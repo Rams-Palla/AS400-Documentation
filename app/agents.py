@@ -60,6 +60,31 @@ class EvidenceLocation(Contract):
     role: Literal["direct", "context", "declaration", "caller", "runtime"]
 
 
+class CalculationInput(Contract):
+    name: str
+    variable: str
+    meaning: str
+    origin: str
+    numeric_type: str | None = None
+
+
+class CalculationValue(Contract):
+    variable: str
+    value: str
+
+
+class CalculationExample(Contract):
+    expression: str
+    values: list[CalculationValue]
+    result: str
+
+
+class CalculationDetail(Contract):
+    expressions: list[str]
+    inputs: list[CalculationInput]
+    example: CalculationExample | None = None
+
+
 class ManualDetail(Contract):
     kind: Literal["business policy", "technical processing", "control logic", "interface", "data lineage"]
     subfunction: str | None = None
@@ -88,6 +113,7 @@ class ManualDetail(Contract):
     precision_rounding: str | None = None
     transaction_boundary: str | None = None
     replaces_claim: str | None = None
+    calculation: CalculationDetail | None = None
 
 
 class SourceClaim(Claim):
@@ -1129,6 +1155,98 @@ def refine_material_documentation(discovery, preceding, feedback, cache, sources
                                 "archived_recovery": recovery}})
     return result
 
+
+
+def refine_calculations(discovery, preceding, feedback, cache, sources):
+    """Keep accepted findings intact and author only source-indexed calculations."""
+    from .calculations import calculation_sites, verify_note
+
+    if AGENT_RUNTIME != "direct" or sources is None:
+        raise ValueError("Calculation refinement requires the direct hybrid runtime and original source evidence.")
+    started = time.monotonic()
+    sites_by_path = {path: sites for path in sources.index() if (sites := calculation_sites(
+        path, sources.paths[path]["kind"], sources.lines(path)))}
+    existing = {note["id"]: note for note in preceding.get("calculation_documentation", [])}
+    covered = {site for note in existing.values() if not note["missing_detail"] for site in note["sites"]}
+    claims = preceding["claims"]
+    taxonomy = sorted({row["feature"] for row in claims if row.get("feature")
+                       and (row.get("detail") or {}).get("site_topic") == "module_taxonomy"})
+    by_member = defaultdict(list)
+    for claim in claims:
+        if claim["section"] in {"programs", "rules", "interfaces", "database"}:
+            for path in {ref["path"] for ident in claim["evidence"] if (ref := sources.resolve(ident))} & sites_by_path.keys():
+                by_member[path].append(claim)
+    limit = max(1, min(24, int(os.getenv("IBMI_CALCULATION_MEMBER_LIMIT", "12"))))
+    budget = semantic_context_budget()
+    contexts = []
+    for path, sites in sorted(sites_by_path.items(), key=lambda item: (-len(item[1]), item[0])):
+        pending = [site for site in sites if site["id"] not in covered]
+        if not pending or len(contexts) >= limit:
+            continue
+        candidate_lines = {site["line"] for site in pending}
+        spans = sorted(sources.spans(path), key=lambda ref: (
+            not any(ref["start"] <= line <= ref["end"] for line in candidate_lines), ref["start"]))
+        support, _ = source_support(discovery, sources, path, limit=budget // 4)
+        evidence, size = [], 0
+        for ref in [*spans, *support]:
+            cost = len(encode(ref))
+            if size + cost <= budget * 3 // 4:
+                size += cost
+                evidence.append(ref)
+        allowed = {ref["id"] for ref in evidence}
+        related = []
+        for row in by_member[path]:
+            refs = [ident for ident in row["evidence"] if ident in allowed]
+            if refs:
+                related.append({"text": row["text"][:450], "feature": row.get("feature"), "evidence": refs})
+        hints = [{key: value for key, value in site.items() if key in {"line", "category", "expression"}}
+                 for site in pending if any(ref["path"] == path and ref["start"] <= site["line"] <= ref["end"]
+                                            for ref in evidence)]
+        contexts.append(AgentContext(evidence=evidence, claims=related[:8], feedback=feedback,
+            sections=["programs"], static_hints=hints, capabilities=taxonomy,
+            scope=f"Calculation documentation for {path}. Write only a material calculation in this implementing member. "
+            "The static hints identify every calculation expression still needing documentation. Cover each hinted "
+            "source line. Separate distinct SQL statements and independently initiated algorithms. "
+            "Group intermediate aggregates and ordered guards with their owning calculation, and separate independent "
+            "algorithms in separate findings. Use a business-oriented heading and the owning supplied module label "
+            "as feature if supported. Use detail.site_topic=calculations. In detail.calculation.expressions copy the "
+            "listed material technical expressions verbatim and cite each exact implementing line as direct. "
+            "Supply structured inputs with source variable and origin, business formula, preconditions, ordered steps, "
+            "decisions with actual operators and return codes, numeric precision and scale, outcomes and implementation "
+            "effects. Always supply detail.formula as a business-readable description plus the technical expression. "
+            "Omit temporary evidence aliases from narrative prose. Cite numeric declarations and data reads and writes. "
+            "If the rounding mode is absent say so. "
+            "For a simple arithmetic intermediate, provide an example using illustrative values and the exact "
+            "cited expression from the hints. Use strings for values and result. Leave example null if not meaningful. "
+            "Report limitations instead of inventing logic. Do not write other findings."))
+
+    async def refine():
+        async with asyncio.timeout(900):
+            return await author_batches(contexts, cache, sources, allow_partial=True)
+
+    outputs, metrics, _ = asyncio.run(refine()) if contexts else ([], {"requests": 0, "cache_hits": 0,
+                                                                   "input_tokens": 0, "output_tokens": 0}, None)
+    rejected = 0
+    for output in outputs:
+        for row in output["claims"]:
+            direct_members = {ref["path"] for item in (row.get("detail") or {}).get("evidence_locations", [])
+                              if item["role"] == "direct" and (ref := sources.resolve(item["evidence_id"]))}
+            legacy = [claim for path in sorted(direct_members) for claim in by_member[path] if any(
+                loc["role"] == "direct" and (ref := sources.resolve(loc["evidence_id"])) and ref["path"] == path
+                for loc in (claim.get("detail") or {}).get("evidence_locations", []))]
+            if note := verify_note(row, sources, sites_by_path, legacy):
+                old = existing.get(note["id"])
+                if not old or set(note["missing_detail"]) <= set(old["missing_detail"]):
+                    existing[note["id"]] = note
+            else:
+                rejected += 1
+    return {**preceding, "calculation_documentation": list(existing.values()),
+            "calculation_gaps": list(dict.fromkeys(gap for output in outputs for gap in output["gaps"])),
+            "metrics": {**metrics, "agent": "A3", "runtime": DIRECT_RUNTIME,
+                         "material_refinement": preceding.get("metrics", {}).get("material_refinement", {}),
+                         "duration_ms": round((time.monotonic() - started) * 1000),
+                         "calculation_refinement": {"selected_members": len(contexts), "accepted": len(existing),
+                                                    "rejected": rejected}}}
 
 
 def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, section=None):

@@ -2,19 +2,38 @@
 
 The CLI snapshots an approved IBM i source export and generates a searchable Doxygen business reference with Graphviz diagrams, source links and a downloadable ZIP. It stops at a version-specific SME review gate. CLMAPP is the supplied synthetic benchmark. [Business-module site contract](docs/business-module-reference.md)
 
+## Current local review draft
+
+[Open CLMAPP revision 22 on port 8030](http://127.0.0.1:8030/). The draft uses the direct Azure runtime and the `AS400_CLMAPP_Synthetic_Source.zip` snapshot. [Revision 22 ZIP](.runtime/targeted-evidence-8030/targeted-evidence-v22.zip)
+
+To reopen the saved draft when the viewer is stopped, run:
+
+```powershell
+$env:APP_MODE = 'local'
+$env:AGENT_RUNTIME = 'direct'
+$env:APP_DATA = '.runtime/targeted-evidence-8030'
+$project = 'c7b640ffb25f4205ab1f272735243264'
+$revision = 22
+$viewerPort = 8030
+.\.venv\Scripts\python.exe -m app.cli serve $project --draft $revision --port $viewerPort
+```
+
 ## Local POC
 
 Use Python 3.12. Install Doxygen to render the website and Graphviz to render the diagrams. Set `DOXYGEN_PATH` and `GRAPHVIZ_DOT` if they are outside PATH.
+
+Stop the current viewer before using port 8030 for a separate run, or choose a free port and use it in the URL.
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 $env:APP_MODE = 'local'
 $env:APP_DATA = '.runtime/headless'
-.\.venv\Scripts\python.exe -m app.cli run sourcefiles.zip --name 'CLMAPP' --interactive --port 8004 --timeout 14400
+$viewerPort = 8030
+.\.venv\Scripts\python.exe -m app.cli run AS400_CLMAPP_Synthetic_Source.zip --name 'CLMAPP' --interactive --port $viewerPort --timeout 14400
 ```
 
-At the review prompt, open the draft at [http://127.0.0.1:8004/](http://127.0.0.1:8004/). Enter `approve` after reviewing the draft and `proceed` to publish it. The same URL serves the release while the command remains open. Other choices include `reject` with a reason, `revise rules` to rewrite and review only Business rules and processing logic, `rerun discovery` to rerun an earlier phase, and `leave` to save the checkpoint. Continue a saved run with `resume $project --interactive --port 8004 --timeout 14400`. An interrupted or timed-out wait retains its project and artifacts.
+At the review prompt, open the draft at [http://127.0.0.1:8030/](http://127.0.0.1:8030/). Enter `approve` after reviewing the draft and `proceed` to publish it. The same URL serves the release while the command remains open. Other choices include `reject` with a reason, `revise rules` to rewrite and review only Business rules and processing logic, `rerun discovery` to rerun an earlier phase, and `leave` to save the checkpoint. Continue a saved run with `resume $project --interactive --port $viewerPort --timeout 14400`. An interrupted or timed-out wait retains its project and artifacts.
 
 The manual includes a feature index, linked functional units and rules, field-level DDS and SQL declarations, consolidated relationship views, and archived source excerpts at cited lines. The ZIP contains those excerpts, so distribute it with the same access controls as the export. Each Golden Template includes a content contract and an illustrative sample as input to A3.
 
@@ -32,10 +51,10 @@ $project = '<project-id-from-run>'
 .\.venv\Scripts\python.exe -m app.cli export $project draft-v1.zip --draft 1
 .\.venv\Scripts\python.exe -m app.cli approve $project --revision 1
 .\.venv\Scripts\python.exe -m app.cli publish $project
-.\.venv\Scripts\python.exe -m app.cli serve $project --port 8000
+.\.venv\Scripts\python.exe -m app.cli serve $project --port $viewerPort
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The viewer serves one selected bundle on loopback. To preview a draft, launch `serve` with `--draft <revision>`. Restart the viewer after publishing a new version to switch the displayed bundle.
+Open [http://127.0.0.1:8030/](http://127.0.0.1:8030/) when using the port above. The viewer serves one selected bundle on loopback. To preview a draft, launch `serve` with `--draft <revision>`. Restart the viewer after publishing a new version to switch the displayed bundle.
 
 ## Structured review and refinement
 
@@ -56,6 +75,8 @@ Engineers can change the versioned [blueprints](blueprints), [IBM i parser](app/
 
 The manual includes a searchable symptom and result-code catalogue, member walkthroughs, source-ordered CL workflows, and a logical data model. Follow these views to the original source and exported object references. Coverage and citation checks appear separately from semantic accuracy, native runtime behavior, and IBM i maintenance acceptance.
 
+Use `rerun $project --phase documentation --section calculation-gaps` to refine business calculations in a saved direct-mode draft. The pipeline reuses accepted findings and targets members with uncovered calculation expressions. [GAP-01 calculation documentation](docs/gap-01-calculations.md)
+
 ## Validated CLMAPP walkthrough
 
 With the renderers configured, generate a synthetic example that submits inventory feedback, reruns Discovery, approves v2, and publishes the ZIP:
@@ -63,7 +84,7 @@ With the renderers configured, generate a synthetic example that submits invento
 ```powershell
 .\.venv\Scripts\python.exe -m scripts.headless_demo
 $demoProject = (Get-Content samples/execution-results.json -Raw | ConvertFrom-Json).project_id
-.\.venv\Scripts\python.exe -m app.cli serve $demoProject
+.\.venv\Scripts\python.exe -m app.cli serve $demoProject --port 8030
 ```
 
 - [Generated CLMAPP release ZIP](samples/clmapp-documentation.zip)

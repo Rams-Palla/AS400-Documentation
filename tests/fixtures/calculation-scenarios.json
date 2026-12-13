@@ -1,0 +1,32 @@
+[
+  {
+    "member": "CLMPAYQ.SQLRPGLE",
+    "module": "Payment Processing",
+    "sites": [
+      [26, "coalesce(sum(AMOUNT),0)"],
+      [28, "amt+pend+paid"],
+      [29, "amt+pend+paid"]
+    ],
+    "ordered_source": [
+      [28, "if amt+pend+paid>reserve; rc='NORESERVE'; return;"],
+      [29, "if amt+pend+paid>net; rc='ASSESSCAP'; return;"],
+      [30, "insert into CPAY"],
+      [31, "if sqlcode<>0; rc='SQLERROR';"]
+    ]
+  },
+  {
+    "member": "CLMPAYI.SQLRPGLE",
+    "module": "Payment Processing",
+    "sites": [
+      [23, "paid+amt"],
+      [24, "paid+amt"],
+      [32, "amt*100"]
+    ],
+    "ordered_source": [
+      [23, "if paid+amt>reserve; rc='NORESERVE'; return;"],
+      [24, "if paid+amt>net; rc='ASSESSCAP'; return;"],
+      [25, "if amt>999999999.99; rc='IFLIMIT'; return;"],
+      [26, "update CPAY set PAYSTAT='I'"]
+    ]
+  }
+]

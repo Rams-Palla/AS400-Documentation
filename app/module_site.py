@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 from xml.etree import ElementTree
 
 from .assembly import Link, esc, highlighted, run_renderer, table
+from .calculations import MATERIAL_FIELDS
 from .catalog import feature_key
 from .config import ROOT
 from .completeness import contract_assessment, contract_status
@@ -18,10 +19,6 @@ from .store import digest, encode
 
 CONTRACT = json.loads((ROOT / "blueprints/golden/business-site.json").read_text(encoding="utf-8"))
 UNAVAILABLE = "The approved export and authored findings do not establish this information."
-ARITHMETIC_CONDITION = re.compile(
-    r"^\s*(?:IF|ELSEIF|WHEN)\s+(?P<expression>[^;]*(?:\s[+*/-]\s|\w[+*/-]\w)[^;]*[<>]=?[^;]*)\s*;",
-    re.I,
-)
 
 
 @dataclass
@@ -122,6 +119,18 @@ class BusinessSite:
         self.claim_destinations = {}
         self.contracts_assessed = []
         self.taxonomy = {}
+        self.calculation_sites = defaultdict(list)
+        self.calculation_notes = defaultdict(list)
+        self.calculation_owners = defaultdict(set)
+        canonical = {feature_key(row.get("feature")) for row in self.by_section["overview"]
+                     if (row.get("detail") or {}).get("site_topic") == "module_taxonomy"}
+        for entry in document.get("calculation_sites", []):
+            self.calculation_sites[entry["path"]].append(entry)
+        for note in document.get("calculation_documentation", []):
+            self.calculation_notes[note["path"]].append(note)
+            owner = feature_key(note.get("feature"))
+            if owner and owner in canonical:
+                self.calculation_owners[note["path"]].add(owner)
 
     def page(self, key, title, parent=None):
         page = Page(key, title)
@@ -357,25 +366,12 @@ class BusinessSite:
                 ([self.member(path), statement, target, self.cite(path, line)]
                  for (path, line), (statement, target) in sorted(steps.items())))
             data["reporting"] += self.record_listing([layout for layout in layouts if layout["path"] in printers])
-        data["calculations"] = rows(["Calculation", "Formula", "Precision or rounding", "Direct source"],
-            ([row.get("heading") or row["text"], row["detail"]["formula"],
-              row["detail"].get("precision_rounding") or "Precision requires source verification",
-              self.cite(ref["path"], loc["start"])]
-             for row in by_topic["calculations"] for ref in self.traces[row["id"]]
-             for loc in ref.get("locations", []) if loc["role"] == "direct"))
-        comparison_sites = {}
-        for row in by_topic["validation"] + by_topic["functionalities"] + by_topic["calculations"]:
-            for ref in self.traces[row["id"]]:
-                for loc in ref.get("locations", []):
-                    if loc["role"] != "direct" or ref["path"] not in programs:
-                        continue
-                    for line in range(loc["start"], loc["end"] + 1):
-                        code = self.sources.get(ref["path"], {}).get(line, "")
-                        if match := ARITHMETIC_CONDITION.match(code):
-                            comparison_sites.setdefault((ref["path"], line), (match["expression"].strip(), row["id"]))
-        data["calculations"] += rows(["Implementing program", "Observed source comparison", "Associated explanation", "Direct source"],
-            ([self.member(path), expression, self.claims[ident].get("heading") or self.claims[ident]["text"], self.cite(path, line)]
-             for (path, line), (expression, ident) in sorted(comparison_sites.items())))
+        owner = feature_key(self.modules[-1]["name"])
+        calculation_programs = {path for path in programs if not self.calculation_owners[path]
+                                or owner in self.calculation_owners[path]}
+        module_notes = [note for path in sorted(calculation_programs) for note in self.calculation_notes[path]
+                        if not self.calculation_owners[path] or feature_key(note.get("feature")) == owner]
+        data["calculations"] = self.calculation_content(calculation_programs, module_notes)
         program_models = self.doc["developer_maintenance"]["programs"]
         data["operations"] = rows(["Program", "Observed counter update", "Exact source"],
             ([self.member(path), counter.get("statement") or counter.get("counter") or counter.get("name"),
@@ -423,12 +419,16 @@ class BusinessSite:
                     "exchange": ["source field bindings"] if data["exchange"] else [],
                     "operations": ["batch wrapper steps"] if jobs else [],
                     "reporting": ["printer file output"] if print_writes else [],
-                    "calculations": ["source-cited formula"] if data["calculations"] else [],
                     "errors": ["source outcome branches"] if branches else [],
                 }
-                self.assess(node, topic, title, anchor, by_topic[topic], bool(data.get(topic) or diagram),
-                            signals=signals.get(topic, ()))
-                content = self.findings(by_topic[topic], node) + data.get(topic, "") + diagram
+                if topic == "calculations":
+                    self.assess_calculations(node, title, anchor, calculation_programs, module_notes,
+                                             by_topic[topic], bool(data["calculations"]))
+                    content = data["calculations"] + self.findings(by_topic[topic], node)
+                else:
+                    self.assess(node, topic, title, anchor, by_topic[topic], bool(data.get(topic) or diagram),
+                                signals=signals.get(topic, ()))
+                    content = self.findings(by_topic[topic], node) + data.get(topic, "") + diagram
                 if content:
                     shown += 1
                     node.add(anchor, f"{number}.{group_index}.{shown} {title}", content, level=2)
@@ -728,6 +728,89 @@ class BusinessSite:
             "evidence_availability": "direct" if direct else "source signals available" if signals or structural
             else "partial" if claims else "unknown",
             "claims": [row["id"] for row in claims], "required_detail": requirements,
+        })
+
+    def calculation_content(self, programs, notes):
+        content = []
+        authored = {ident for note in notes for ident in note["sites"]}
+        ledger = {row["path"]: row["functional_blocks"] for row in self.doc.get("source_coverage_ledger", [])}
+        for note in notes:
+            path, detail = note["path"], note["detail"]
+            calculation = detail["calculation"]
+            sites = [site for site in self.calculation_sites[path] if site["id"] in note["sites"]]
+            title = note["title"] or self.members[path]["member"]
+            part = [f'<h4>{esc(title)}</h4>', paragraph(note["text"]), paragraph(detail["purpose"] or ""),
+                    rows(["Input", "Source variable or field", "Business meaning", "Data source", "Authored numeric type"],
+                         ([row["name"], row["variable"], row["meaning"], row["origin"],
+                           row["numeric_type"] or "Unverified"] for row in calculation["inputs"])),
+                    "<h5>Calculation formula</h5>", paragraph(detail["formula"]),
+                    rows(["Technical expression", "Source statement in evaluation order", "Functional responsibility", "Exact source"],
+                         ([site["expression"], self.sources.get(path, {}).get(site["line"], "").strip(),
+                           ", ".join(dict.fromkeys(block["responsibility"]
+                             for block in ledger.get(path, []) if any(first <= site["line"] <= last
+                                                                      for first, last in block["source_ranges"])))
+                           or site["category"], self.cite(path, site["line"])] for site in sites))]
+            declarations = note.get("numeric_declarations", {})
+            part.append(rows(["Variable", "Source-declared type", "Precision", "Scale", "Declaration"],
+                             ([variable, row["type"], row["precision"], row["scale"], self.cite(row["path"], row["line"])]
+                              for variable, row in declarations.items())))
+            for key, heading in (("preconditions", "Preconditions"), ("steps", "Calculation steps"),
+                                 ("outputs", "Output and business outcome"), ("limitations", "Evidence limitations")):
+                if detail.get(key):
+                    body = list_items(detail[key])
+                    if key == "steps":
+                        body = "<ol>" + body.removeprefix("<ul>\n").removesuffix("</ul>\n") + "</ol>"
+                    part.extend([f"<h5>{heading}</h5>", body])
+            if detail.get("branches"):
+                part.extend(["<h5>Validation and decision logic</h5>",
+                             rows(["Condition", "Action", "Outcome"],
+                                  ([item["condition"], item["action"], item.get("outcome")] for item in detail["branches"]))])
+            if detail.get("precision_rounding"):
+                part.extend(["<h5>Numeric behaviour</h5>", paragraph(detail["precision_rounding"])])
+            if example := calculation.get("example"):
+                values = ", ".join(f'{item["variable"]} = {item["value"]}' for item in example["values"])
+                part.extend(["<h5>Illustrative worked example</h5>",
+                             paragraph(f'{values}. {example["expression"]} = {example["result"]}.')])
+            dependencies = sorted({row["target_path"] for row in self.access[path] if row.get("target_path")})
+            part.extend(["<h5>Implementation and source evidence</h5>", self.object_list({path, *dependencies}),
+                         self.edge_list(edge for edge in [*self.edges[path], *self.incoming[path]]
+                                        if edge.get("resolved") and edge["category"] in {"program call", "program invocation"}),
+                         rows(["Evidence role", "Source"], ([loc["role"], self.cite(loc["path"], loc["start"])]
+                                                             for loc in note["locations"]))])
+            content.extend(part)
+        pending = [site for path in sorted(programs) for site in self.calculation_sites[path]
+                   if site["id"] not in authored]
+        if pending:
+            content.extend(["<h4>Calculation candidates awaiting explanation</h4>",
+                            rows(["Implementing program", "Source expression", "Exact source"],
+                                 ([self.member(site["path"]), site["expression"], self.cite(site["path"], site["line"])]
+                                  for site in pending))])
+        return "".join(content)
+
+    def assess_calculations(self, node, title, anchor, programs, notes, claims, present):
+        sites = {site["id"] for path in programs for site in self.calculation_sites[path]}
+        complete = {ident for note in notes if not note["missing_detail"] for ident in note["sites"]}
+        missing = sorted({item for note in notes for item in note["missing_detail"]})
+        if sites and sites <= complete:
+            status, state, applicability = "evidence qualified", "applicable and complete", "evidenced"
+        elif sites and notes:
+            status, state, applicability = "incomplete", "applicable but incomplete", "evidenced"
+        elif sites:
+            status, state, applicability = "incomplete", "applicable but missing authored documentation", "evidenced"
+        elif claims:
+            status, state, applicability = "missing evidence", "applicable but missing verified calculation evidence", "evidenced"
+        elif any(path not in self.sources for path in programs):
+            status, state, applicability = "undetermined", "applicability undetermined", "undetermined"
+        else:
+            status, state, applicability = "not applicable", "no material calculation candidates in the attributed source", "not applicable"
+        self.contracts_assessed.append({
+            "id": f"{node.key}:calculations", "topic": "calculations", "expected_content": title,
+            "component": node.title, "location": f"{node.url}#{anchor}" if present or claims else None,
+            "status": status, "applicability": applicability, "limitation": state, "calculation_state": state,
+            "validation": "structural", "independent_validation": "not validated",
+            "source_signals": sorted(sites), "uncovered_sites": sorted(sites - complete),
+            "missing_detail": missing, "claims": [row["id"] for row in claims],
+            "calculation_notes": [note["id"] for note in notes], "required_detail": list(MATERIAL_FIELDS),
         })
 
     def source_contract(self, node, anchor, topic, *, available, reason):
@@ -1078,6 +1161,9 @@ class BusinessSite:
                  and self.claims[item["id"]].get("origin") != "dependency index"]
         node.add(key + "_description", "Detailed Description", self.findings(
                  [item for item in found if item["section"] not in {"inventory", "rules", "programs"}], node) or paragraph(UNAVAILABLE))
+        if self.calculation_sites[path]:
+            node.add(key + "_calculations", "Business Logic and Calculations",
+                     self.calculation_content({path}, self.calculation_notes[path]))
         out, incoming = self.edges[path], self.incoming[path]
         includes = [edge for edge in out if edge["category"] == "copybook"]
         node.add(key + "_includes", "Includes and Copybooks", self.edge_list(includes))
@@ -1233,6 +1319,22 @@ WARN_IF_UNDOCUMENTED = NO
         "counts": dict(Counter(row["status"] for row in site.contracts_assessed)),
         "independent_semantic_validation": "not validated",
     })
+    per_site = defaultdict(list)
+    for notes in site.calculation_notes.values():
+        for note in notes:
+            for ident in note["sites"]:
+                per_site[ident].append(note)
+    assets["calculation-contracts.json"] = encode({
+        "modules": [row for row in site.contracts_assessed if row["topic"] == "calculations"],
+        "sites": [{**entry, "status": "evidence qualified" if any(not note["missing_detail"] for note in per_site[entry["id"]])
+                   else "incomplete" if per_site[entry["id"]] else "missing authored documentation",
+                   "documentation": [note["id"] for note in per_site[entry["id"]]],
+                   "reference": f'{file_key(entry["path"])}.html#{file_key(entry["path"])}_calculations',
+                   "source": f'{source_key(entry["path"])}.html#L{entry["line"]}'}
+                  for entries in site.calculation_sites.values() for entry in entries],
+        "limitations": site.doc.get("calculation_gaps", []),
+        "independent_semantic_validation": "not validated",
+    })
     assets["maintenance-journeys.json"] = encode({
         "entries": [{**journey, "structural_path_present": complete_journey(journey)} for journey in site.journeys],
         "end_to_end": "not validated",
@@ -1310,7 +1412,9 @@ def validate_navigation(assets, site_model):
     journey_locations = {row[key] for row in journeys for key in
                          ("entry", "module", "operation", "workflow", "rule", "processing_block", "program", "source") if row.get(key)}
     journey_locations.update(target for row in journeys for target in row.get("data", []))
-    for target in sections | targets | contract_locations | journey_locations:
+    calculations = json.loads(assets["calculation-contracts.json"])["sites"]
+    calculation_targets = {row[key] for row in calculations for key in ("reference", "source")}
+    for target in sections | targets | contract_locations | journey_locations | calculation_targets:
         path, _, fragment = target.partition("#")
         if path not in assets or fragment and path in anchors and fragment not in anchors[path]:
             raise ValueError(f"Doxygen navigation has an invalid destination: {target}")

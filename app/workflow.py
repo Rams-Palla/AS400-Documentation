@@ -186,7 +186,11 @@ def execute(store, task, agent=None):
                 inputs.insert(0, {"claims": [row for row in preceding["claims"] if row["section"] != selected["section"]
                                               and row.get("origin") != "dependency index"], "gaps": []})
             material = bool(selected and selected["section"] == "material-gaps")
-            if material:
+            calculations = bool(selected and selected["section"] == "calculation-gaps")
+            if calculations:
+                from .agents import refine_calculations
+                result = refine_calculations(discovery, preceding, feedback, cache, sources)
+            elif material:
                 from .agents import refine_material_documentation
                 preserved = read_json(store, selected["preservation_key"]) if selected.get("preservation_key") else None
                 result = refine_material_documentation(discovery, preceding, feedback, cache, sources,
@@ -194,7 +198,7 @@ def execute(store, task, agent=None):
             else:
                 result = run_agent("A3", discovery, inputs, feedback, cache, sources,
                                    section=selected["section"] if selected else None)
-            if selected and not material:
+            if selected and not (material or calculations):
                 fresh_claims = result["claims"]
                 ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}
                 result["claims"] = [
@@ -223,7 +227,7 @@ def execute(store, task, agent=None):
         evidence = get_input(store, run, "evidence")
         selected = run.get("documentation_rework", {})
         previous = None
-        if sources is not None and selected.get("section") == "material-gaps" and selected.get("preservation_key"):
+        if sources is not None and selected.get("section") in {"material-gaps", "calculation-gaps"} and selected.get("preservation_key"):
             from .semantic_recovery import carry_previous
             previous = read_json(store, selected["preservation_key"])
             restored, recovery = carry_previous(author["claims"], previous, sources)
@@ -434,10 +438,15 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
             if section:
                 from .agents import TITLES
                 previous = run["artifacts"].get("documentation")
-                if target != "documentation" or not previous or section not in {*TITLES, "material-gaps"} or section in {"traceability", "quality"}:
+                if (target != "documentation" or not previous
+                        or section not in {*TITLES, "material-gaps", "calculation-gaps"}
+                        or section in {"traceability", "quality"}):
                     raise Conflict("Select an authored section and rerun from documentation after a draft exists.")
+                retained_key = run.get("documentation_rework", {}).get("preservation_key")
                 run["documentation_rework"] = {"section": section, "key": previous["key"],
                                                "review_key": run["artifacts"].get("evidence", {}).get("key")}
+                if section == "calculation-gaps" and retained_key:
+                    run["documentation_rework"]["preservation_key"] = retained_key
                 if section == "material-gaps":
                     run["validation_profile"] = "pragmatic-strict"
                     if preservation_key:

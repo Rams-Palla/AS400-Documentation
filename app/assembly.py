@@ -292,6 +292,14 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
             "sections": sections, "inventory": list(files.values()), "edges": edges,
             "traceability": traces, "quality": summary, "review_issues": issues, "gaps": gaps,
             "features": features, "feature_associations": associations, "record_layouts": layouts, "provenance": provenance}
+    from .calculations import calculation_sites, published_notes
+    if original is not None:
+        doc["calculation_sites"] = redact_record([
+            site for path in original.index()
+            for site in calculation_sites(path, original.paths[path]["kind"], original.lines(path))
+        ])
+    doc["calculation_documentation"] = redact_record(published_notes(author.get("calculation_documentation", [])))
+    doc["calculation_gaps"] = redact_record(author.get("calculation_gaps", []))
     doc["data_access"], doc["field_usage"], doc["screen_formats"] = source_references(doc, original)
     if sources is not None:
         ledger = doc["source_coverage_ledger"] = coverage_ledger(discovery, sources, claims)

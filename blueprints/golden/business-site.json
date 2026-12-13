@@ -10,7 +10,7 @@
     "exchange": ["inputs", "lineage", "outputs", "exceptions"],
     "database": ["affected_data", "steps"],
     "validation": ["trigger", "preconditions", "branches"],
-    "calculations": ["formula", "inputs", "steps", "outputs"],
+    "calculations": ["purpose", "formula", "inputs", "preconditions", "steps", "outputs", "precision_rounding"],
     "integrations": ["inputs", "outputs", "exceptions"],
     "errors": ["branches", "diagnostics"],
     "operations": ["trigger", "steps", "exceptions"]

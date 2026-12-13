@@ -300,7 +300,8 @@ def parser():
             method.add_argument("--automatic", action="store_true")
             sub.add_argument("--comment", default="")
             sub.add_argument("--item", action="append", default=[])
-            sub.add_argument("--section", choices=[*[key for key in TITLES if key not in {"traceability", "quality"}], "material-gaps"],
+            sub.add_argument("--section", choices=[*[key for key in TITLES if key not in {"traceability", "quality"}],
+                                                   "material-gaps", "calculation-gaps"],
                              help="Regenerate one authored section or refine material gaps with --phase documentation")
             sub.add_argument("--preserve-draft", type=Path, help="Reuse compatible same-source findings from an archived draft")
         if name == "resume":

@@ -133,6 +133,26 @@ def check(browser, url, profile):
                         f"location.pathname.endsWith({json.dumps(source_page)}) && "
                         f"Boolean(document.getElementById({json.dumps(source_anchor)}))"))
                 try:
+                    with urlopen(url + "calculation-contracts.json", timeout=5) as response:
+                        calculations = json.load(response)["sites"]
+                except HTTPError as exc:
+                    if exc.code != 404:
+                        raise
+                    calculations = []
+                calculation = next((row for row in calculations if row["status"] == "evidence qualified"), None)
+                if calculation:
+                    dev.command("Page.navigate", {"url": url + calculation["reference"]})
+                    anchor = json.dumps(calculation["reference"].partition("#")[2])
+                    selector = json.dumps(f'a[href="{calculation["source"]}"]')
+                    result["calculation_source_link"] = waitfor(lambda: dev.js(
+                        f"Boolean(document.getElementById({anchor}) && document.querySelector({selector}))"))
+                    dev.js(f"document.querySelector({selector}).click()")
+                    source_page, _, source_anchor = calculation["source"].partition("#")
+                    result["calculation_source_anchor"] = waitfor(lambda: dev.js(
+                        f"location.pathname.endsWith({json.dumps(source_page)}) && "
+                        f"location.hash === {json.dumps('#' + source_anchor)} && "
+                        f"Boolean(document.getElementById({json.dumps(source_anchor)}))"))
+                try:
                     with urlopen(url + "application_hierarchy.svg", timeout=5) as response:
                         has_diagram = response.status == 200
                 except HTTPError as exc:
