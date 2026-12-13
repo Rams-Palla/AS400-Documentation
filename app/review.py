@@ -117,6 +117,11 @@ def feedback_text(items):
 
 
 def approval_ready(run, draft):
+    if run.get("validation_profile") == "pragmatic-strict":
+        validation = draft.get("quality", {}).get("release_quality", {})
+        if (validation.get("blocking_deficiencies") or
+                validation.get("independent_semantic_validation") != "validated"):
+            raise Conflict("Resolve the strict release-quality blockers and record independent validation before approval.")
     for packet in run.get("review_feedback", []):
         for item in packet["items"]:
             if item["lane"] == "agent" and item.get("severity") == "critical":

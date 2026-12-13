@@ -26,7 +26,7 @@ def credential():
     if MODE == "azure":
         client_id, = required("AZURE_CLIENT_ID")
         return ManagedIdentityCredential(client_id=client_id)
-    return AzureCliCredential()
+    return AzureCliCredential(process_timeout=45)
 
 def instrument():
     if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):

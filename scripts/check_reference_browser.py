@@ -94,11 +94,22 @@ def check(browser, url, profile):
                     waitfor(lambda: dev.js("document.readyState === 'complete' && /module_/.test(location.pathname)"))
                     result["module_sections"] = dev.js(
                         "Array.from(document.querySelectorAll('h1,h2')).some(x=>x.innerText.includes('Functional Documentation'))")
+                    result["module_tree_sync"] = waitfor(lambda: dev.js(
+                        "Array.from(document.querySelectorAll('#nav-tree #selected a')).some(a => "
+                        "new URL(a.href).pathname === location.pathname)"))
                 member = next((item for item in site["files"] if item["source"]), None)
                 if member:
                     dev.command("Page.navigate", {"url": url + member["source"] + "#L1"})
                     result["source_anchor"] = waitfor(lambda: dev.js(
                         "location.hash === '#L1' && Boolean(document.getElementById('L1'))"))
+                    reference = json.dumps(member["reference"])
+                    result["file_reference_link"] = waitfor(lambda: dev.js(
+                        f"Array.from(document.querySelectorAll('a')).some(a => "
+                        f"a.getAttribute('href') === {reference} && a.textContent.trim() === 'File reference')"))
+                    dev.js(f"Array.from(document.querySelectorAll('a')).find(a => "
+                           f"a.getAttribute('href') === {reference} && a.textContent.trim() === 'File reference').click()")
+                    result["file_reference_opened"] = waitfor(lambda: dev.js(
+                        f"document.readyState === 'complete' && location.pathname.endsWith({reference})"))
                 try:
                     with urlopen(url + "application_hierarchy.svg", timeout=5) as response:
                         has_diagram = response.status == 200

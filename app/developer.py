@@ -4,7 +4,7 @@ import re
 from collections import Counter, defaultdict
 
 from .catalog import blank_sql_literals, declared_build_targets, mask_sql_comments
-from .discovery import PROGRAMS, decode
+from .discovery import cl_operational_constructs, PROGRAMS, decode
 from .maintenance import code_lines
 from .manual import normalized_target, redact_lines, stable_id
 
@@ -195,8 +195,14 @@ def developer_index(doc, snapshot):
                                            "calls": routes,
                                            "data": access[path], "outcomes": [], "transaction_sites": [],
                                            "counter_sites": [], "coverage": coverage.get(path)}
+        program["operational_sites"] = [
+            {"line": first, "end": last, "operation": command, "category": category}
+            for first, last, command, category in cl_operational_constructs(lines)
+        ] if kind == "CL" else []
+        program["transaction_sites"].extend(
+            site for site in program["operational_sites"] if site["category"] == "transactions")
         for line, code in code_lines(lines, kind):
-            if command := re.match(r"^(?:EXEC\s+SQL\s+)?(COMMIT|ROLLBACK|STRCMTCTL|ENDCMTCTL)\b", code, re.I):
+            if kind != "CL" and (command := re.match(r"^EXEC\s+SQL\s+(COMMIT|ROLLBACK)\b", code, re.I)):
                 program["transaction_sites"].append({"line": line, "operation": command[1].upper()})
             if kind in {"RPG", "RPGLE", "SQLRPGLE"} and (counter := INCREMENT.search(code)):
                 prefix = code[:counter.start()].strip()

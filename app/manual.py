@@ -561,7 +561,7 @@ def source_references(doc, snapshot):
             continue
         declared = {item[1].upper() for text in lines if (item := FILE_USE.match(text))}
         candidates = [item for item in paths.values() if item["member"].upper() in declared
-                      and item["kind"] in DATABASE_KINDS | {"Display file"}]
+                      and item["kind"] in DATABASE_KINDS | {"Display file", "Printer file"}]
         by_token = defaultdict(set)
         for candidate in candidates:
             by_token[candidate["member"].upper()].add(candidate["path"])
@@ -571,8 +571,11 @@ def source_references(doc, snapshot):
             if operation := rpg_access_target(text):
                 op, target = operation
                 found = by_token[target]
-                access.append({"program": path, "target": target, "target_path": next(iter(found)) if len(found) == 1 else None,
-                               "operation": CRUD[op], "statement": op, "line": line, "certainty": "declared syntax"})
+                target_path = next(iter(found)) if len(found) == 1 else None
+                printing = op == "WRITE" and target_path and paths[target_path]["kind"] == "Printer file"
+                access.append({"program": path, "target": target, "target_path": target_path,
+                               "operation": "print" if printing else CRUD[op], "statement": op,
+                               "line": line, "certainty": "declared syntax"})
             # Qualified field references avoid conflating unrelated unqualified names.
             statement = re.sub(r"'(?:[^']|'')*'|//.*", " ", text)
             for parent, field in re.findall(r"\b([A-Z_][\w]*)\.([A-Z_][\w]*)\b", statement, re.I):

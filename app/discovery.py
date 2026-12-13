@@ -135,6 +135,52 @@ def classify(path, metadata):
     return KINDS.get(suffix, KINDS.get(metadata.get("source_type", "").lower(), "Other"))
 
 
+CL_TOKEN = re.compile(r"/\*|\*/|'(?:[^']|'')*'|[^'/*]+|.", re.S)
+CL_HEAD = re.compile(r"^(?:[\w@$#]+:\s*)?(?:[\w@$#]+/)?([\w@$#]+)\b(.*)", re.I)
+CL_BUILD = re.compile(r"CRT(?:SQL(?:RPGI?|CBL[LI]?)|BNDRPG|RPGMOD|PGM|SRVPGM|BNDCBL|CBLMOD|BNDCL|CLMOD|CLPGM|PF|LF|DSPF|PRTF)$")
+
+
+def cl_commands(lines):
+    """Yield complete CL statements with their original continuation coordinates."""
+    in_comment = False
+    pending = []
+    for number, line in enumerate(lines, 1):
+        parts = []
+        for match in CL_TOKEN.finditer(line):
+            token = match[0]
+            if token == "*/" and in_comment:
+                in_comment = False
+            elif token == "/*" and not in_comment:
+                in_comment = True
+                parts.append(" ")
+            elif not in_comment:
+                parts.append(token)
+        code = "".join(parts).strip()
+        if not code:
+            continue
+        continued = code.endswith(("+", "-"))
+        pending.append((number, code[:-1].rstrip() if continued else code))
+        if not continued:
+            yield pending[0][0], number, " ".join(piece for _, piece in pending)
+            pending.clear()
+
+
+def cl_operational_constructs(lines):
+    """Resolve command semantics before considering similarly named parameters."""
+    for first, last, statement in cl_commands(lines):
+        if not (head := CL_HEAD.match(statement)):
+            continue
+        command, tail = head[1].upper(), head[2].lstrip()
+        if command in {"COMMIT", "ROLLBACK"} and not tail.startswith("("):
+            yield first, last, command, "transactions"
+        elif command in {"STRCMTCTL", "ENDCMTCTL"}:
+            yield first, last, command, "commitment control"
+        elif command in {"STRJRNPF", "ENDJRNPF", "STRJRN", "ENDJRN", "CRTJRN", "CRTJRNRCV"}:
+            yield first, last, command, "journaling"
+        elif CL_BUILD.fullmatch(command):
+            yield first, last, command, "build and deployment"
+
+
 def scan(path, data, meta):
     posix = PurePosixPath(path)
     kind = classify(path, meta)

@@ -78,9 +78,12 @@ class DirectAgent:
                 identity = credential()
                 resources.callback(identity.close)
                 get_token = get_bearer_token_provider(identity, SCOPE)
+                token_lock = asyncio.Lock()
 
                 async def get_access_token():
-                    return await asyncio.to_thread(get_token)
+                    # A cold provider cache can otherwise start an Azure CLI process per concurrent request.
+                    async with token_lock:
+                        return await asyncio.to_thread(get_token)
 
                 auth = get_access_token
             transport = {}

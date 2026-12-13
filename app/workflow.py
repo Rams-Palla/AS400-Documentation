@@ -185,9 +185,16 @@ def execute(store, task, agent=None):
             if sources is not None and selected and selected["section"] in {"overview", "architecture"}:
                 inputs.insert(0, {"claims": [row for row in preceding["claims"] if row["section"] != selected["section"]
                                               and row.get("origin") != "dependency index"], "gaps": []})
-            result = run_agent("A3", discovery, inputs, feedback, cache, sources,
-                               section=selected["section"] if selected else None)
-            if selected:
+            material = bool(selected and selected["section"] == "material-gaps")
+            if material:
+                from .agents import refine_material_documentation
+                preserved = read_json(store, selected["preservation_key"]) if selected.get("preservation_key") else None
+                result = refine_material_documentation(discovery, preceding, feedback, cache, sources,
+                                                       run["revision"], preserved)
+            else:
+                result = run_agent("A3", discovery, inputs, feedback, cache, sources,
+                                   section=selected["section"] if selected else None)
+            if selected and not material:
                 fresh_claims = result["claims"]
                 ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}
                 result["claims"] = [
@@ -212,10 +219,19 @@ def execute(store, task, agent=None):
         provenance = {"run_id": run["id"], "revision": run["revision"], "source_name": run["source"]["name"],
                       "snapshot_files": run["source"]["files"], "runtime": run_agent_runtime(run),
                       "source_uploaded": run["source"]["uploaded"], "sme_status": "pending"}
-        result = assemble(project, discovery, get_input(store, run, "documentation"),
-                          get_input(store, run, "evidence"), sources, snapshot,
-                          provenance=provenance, analysis=analysis)
+        author = get_input(store, run, "documentation")
+        evidence = get_input(store, run, "evidence")
+        selected = run.get("documentation_rework", {})
+        if sources is not None and selected.get("section") == "material-gaps" and selected.get("preservation_key"):
+            from .semantic_recovery import carry_previous
+            restored, recovery = carry_previous(author["claims"], read_json(store, selected["preservation_key"]), sources)
+            if restored:
+                author = {**author, "claims": [*author["claims"], *restored]}
+                evidence = local_review(discovery, author, sources)
+            provenance["historical_citation_recovery"] = recovery
+        result = assemble(project, discovery, author, evidence, sources, snapshot, provenance=provenance, analysis=analysis)
         result["quality"]["evidence_validation"] = run["artifacts"]["evidence"]["runtime"]
+        result["quality"]["validation_profile"] = run.get("validation_profile", "existing")
         if run_agent_runtime(run) == "direct":
             provenance = {**run["artifacts"]["analysis"]["runtime"],
                           "A3": run["artifacts"]["documentation"]["runtime"]}
@@ -303,7 +319,7 @@ def commit(store, task, output=None, error=None):
 
 
 def command(store, project_id, run_id, action, phase, feedback, actor, expected_revision, expected_phase, command_id,
-            routing="manual", review=None, feedback_ids=None, section=None):
+            routing="manual", review=None, feedback_ids=None, section=None, preservation_key=None):
     route = {}
     if feedback_ids:
         if action not in {"rerun", "request_changes"}:
@@ -415,10 +431,19 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
             if section:
                 from .agents import TITLES
                 previous = run["artifacts"].get("documentation")
-                if target != "documentation" or not previous or section not in TITLES or section in {"traceability", "quality"}:
+                if target != "documentation" or not previous or section not in {*TITLES, "material-gaps"} or section in {"traceability", "quality"}:
                     raise Conflict("Select an authored section and rerun from documentation after a draft exists.")
                 run["documentation_rework"] = {"section": section, "key": previous["key"],
                                                "review_key": run["artifacts"].get("evidence", {}).get("key")}
+                if section == "material-gaps":
+                    run["validation_profile"] = "pragmatic-strict"
+                    if preservation_key:
+                        prefix = f'{project_id}/{run_id}/recovery/'
+                        suffix = preservation_key.removeprefix(prefix)
+                        if not preservation_key.startswith(prefix) or len(suffix) != 69 or not suffix.endswith(".json") or any(
+                                char not in "0123456789abcdef" for char in suffix[:-5]):
+                            raise Conflict("The recovery bundle is outside this workflow.")
+                        run["documentation_rework"]["preservation_key"] = preservation_key
                 route["section"] = section
             elif "documentation" in affected:
                 run.pop("documentation_rework", None)
@@ -440,6 +465,14 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
 
 
 def error_code(exc):
+    if isinstance(exc, ExceptionGroup):
+        # Task groups wrap provider failures. Preserve the already sanitized diagnostic.
+        pending = list(exc.exceptions)
+        for error in pending:
+            if isinstance(error, ExceptionGroup):
+                pending.extend(error.exceptions)
+            elif isinstance(error, DirectModelError):
+                return error_code(error)
     if isinstance(exc, DirectModelError):
         return {"type": type(exc).__name__, "message": str(exc)}
     return {"type": type(exc).__name__, "message": "Phase execution failed. Check service diagnostics and retry configuration."}

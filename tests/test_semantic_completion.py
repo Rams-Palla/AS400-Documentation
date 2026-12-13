@@ -186,6 +186,10 @@ def test_doxygen_business_module_site_uses_application_findings_and_original_sou
                    {'issues': [], 'gaps': []}, snapshot, snapshot)
     with ZipFile(BytesIO(package(doc, snapshot))) as output:
         site = json.loads(output.read('site-model.json'))
+        primary, = [page for page in site['pages'] if page['path'] == 'primary_module.html']
+        assert primary['title'].startswith('2. Primary Application Module')
+        primary_html = output.read('primary_module.html').decode()
+        assert '<div class="title">2. Primary Application Module' in primary_html
         report = json.loads(output.read('reference-conformance.json'))
         module, = site['modules']
         assert module['name'] == 'Release allocated stock'

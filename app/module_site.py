@@ -11,13 +11,17 @@ from xml.etree import ElementTree
 from .assembly import Link, esc, highlighted, run_renderer, table
 from .catalog import feature_key
 from .config import ROOT
-from .completeness import contract_status
+from .completeness import contract_assessment, contract_status
 from .discovery import PROGRAMS
 from .store import digest, encode
 
 
 CONTRACT = json.loads((ROOT / "blueprints/golden/business-site.json").read_text(encoding="utf-8"))
 UNAVAILABLE = "The approved export and authored findings do not establish this information."
+ARITHMETIC_CONDITION = re.compile(
+    r"^\s*(?:IF|ELSEIF|WHEN)\s+(?P<expression>[^;]*(?:\s[+*/-]\s|\w[+*/-]\w)[^;]*[<>]=?[^;]*)\s*;",
+    re.I,
+)
 
 
 @dataclass
@@ -76,7 +80,13 @@ class BusinessSite:
         self.modules = []
         self.module_diagrams = {}
         self.journeys = []
+        self.journey_pairs = set()
+        self.journey_scopes = []
         self.operation_links = {}
+        self.operation_records = {}
+        self.associated_owners = defaultdict(list)
+        for link in document["feature_associations"]:
+            self.associated_owners[link["rule"]].append(link)
         self.operations_by_module = defaultdict(list)
         for edge in document["edges"]:
             self.edges[edge["path"]].append(edge)
@@ -265,7 +275,10 @@ class BusinessSite:
         allowed = {key for group in ("functional", "technical") for key, _ in CONTRACT[group]}
         for row in claims:
             topic = (row.get("detail") or {}).get("site_topic")
-            by_topic[topic if topic in allowed else routing.get(row["section"], "summary")].append(row)
+            selected = topic if topic in allowed else routing.get(row["section"], "summary")
+            by_topic[selected].append(row)
+            if (row.get("detail") or {}).get("formula") and selected != "calculations":
+                by_topic["calculations"].append(row)
         edges = [edge for path in sorted(programs) for edge in self.edges[path]]
         accesses = [row for path in sorted(programs) for row in self.access[path]]
         related = set(programs) | {edge["resolved"] for edge in edges if edge.get("resolved")}
@@ -308,6 +321,38 @@ class BusinessSite:
             "operations_catalogue": self.operations(node, claims),
         }
         data["exchange"] = data["data_flow"]
+        printers = {item["path"] for item in layouts if item["kind"] == "Printer file"}
+        print_writes = [row for row in accesses if row.get("target_path") in printers and row["operation"] == "print"]
+        report_programs = {row["program"] for row in print_writes}
+        data["reporting"] = rows(["Implementing program", "Output record", "Printer file", "Direct source"],
+            ([self.member(row["program"]), row["target"], self.member(row["target_path"]),
+              self.cite(row["program"], row["line"])] for row in print_writes))
+        if print_writes:
+            data["reporting"] += paragraph("The export identifies these output record writes. Confirm job schedules and spool settings on IBM i.")
+            data["reporting"] += rows(["Implementing program", "Input access", "Input object", "Direct source"],
+                ([self.member(row["program"]), row["statement"], self.member(row["target_path"] or row["target"]),
+                  self.cite(row["program"], row["line"])] for row in accesses if row["program"] in report_programs
+                 and row["operation"] in {"position", "read"}))
+            data["reporting"] += self.record_listing([layout for layout in layouts if layout["path"] in printers])
+        data["calculations"] = rows(["Calculation", "Formula", "Precision or rounding", "Direct source"],
+            ([row.get("heading") or row["text"], row["detail"]["formula"],
+              row["detail"].get("precision_rounding") or "Precision requires source verification",
+              self.cite(ref["path"], loc["start"])]
+             for row in by_topic["calculations"] for ref in self.traces[row["id"]]
+             for loc in ref.get("locations", []) if loc["role"] == "direct"))
+        comparison_sites = {}
+        for row in by_topic["validation"] + by_topic["functionalities"]:
+            for ref in self.traces[row["id"]]:
+                for loc in ref.get("locations", []):
+                    if loc["role"] != "direct" or ref["path"] not in programs:
+                        continue
+                    for line in range(loc["start"], loc["end"] + 1):
+                        code = self.sources.get(ref["path"], {}).get(line, "")
+                        if match := ARITHMETIC_CONDITION.match(code):
+                            comparison_sites.setdefault((ref["path"], line), (match["expression"].strip(), row["id"]))
+        data["calculations"] += rows(["Implementing program", "Observed source comparison", "Associated explanation", "Direct source"],
+            ([self.member(path), expression, self.claims[ident].get("heading") or self.claims[ident]["text"], self.cite(path, line)]
+             for (path, line), (expression, ident) in sorted(comparison_sites.items())))
         program_models = self.doc["developer_maintenance"]["programs"]
         data["operations"] = rows(["Program", "Observed counter update", "Exact source"],
             ([self.member(path), counter.get("statement") or counter.get("counter") or counter.get("name"),
@@ -354,6 +399,8 @@ class BusinessSite:
                     "invocations": ["source invocations"] if invokes else [],
                     "exchange": ["source field bindings"] if data["exchange"] else [],
                     "operations": ["batch wrapper steps"] if jobs else [],
+                    "reporting": ["printer file output"] if print_writes else [],
+                    "calculations": ["source-cited formula"] if data["calculations"] else [],
                     "errors": ["source outcome branches"] if branches else [],
                 }
                 self.assess(node, topic, title, anchor, by_topic[topic], bool(data.get(topic) or diagram),
@@ -363,7 +410,7 @@ class BusinessSite:
                     shown += 1
                     node.add(anchor, f"{number}.{group_index}.{shown} {title}", content, level=2)
         ids = {row["id"] for row in claims}
-        self.rule_journeys(node, ids)
+        self.journey_scopes.append((node, ids))
 
     @staticmethod
     def diagram_explanation(topic):
@@ -411,21 +458,43 @@ class BusinessSite:
             label = findings[0]["detail"]["subfunction"]
             key = "operation_" + digest(f"{node.key}/{normalized}".encode())[:24]
             location = f"{node.url}#{key}"
-            implementing = {ref["path"] for row in findings if row["section"] == "programs"
-                            for ref in self.traces[row["id"]] if self.members[ref["path"]]["kind"] in PROGRAMS
-                            and any(loc["role"] == "direct" for loc in ref.get("locations", []))}
+            ownership = {}
+            for row in findings:
+                detail = row.get("detail") or {}
+                if row["section"] == "programs" and detail.get("steps"):
+                    for ref in self.traces[row["id"]]:
+                        for loc in ref.get("locations", []):
+                            if loc["role"] == "direct" and self.members[ref["path"]]["kind"] in PROGRAMS:
+                                ownership[ref["path"], loc["start"], loc["end"]] = {
+                                    "basis": "direct functional walkthrough", "finding": row["id"]}
+                for relationship in self.associated_owners[row["id"]]:
+                    for ref in relationship["source"]:
+                        ownership.setdefault((ref["path"], ref["start"], ref["end"]), {
+                            "basis": "evidence-backed rule and implementation association",
+                            "finding": relationship["program"], "rule": row["id"]})
+            for coordinate in list(ownership):
+                path, first, last = coordinate
+                operational = self.doc["developer_maintenance"]["programs"].get(path, {}).get("operational_sites", [])
+                if any(site["category"] == "build and deployment" and first <= site["end"] and site["line"] <= last
+                       for site in operational):
+                    del ownership[coordinate]
+            implementing = {path for path, _, _ in ownership}
             supporting = {ref["path"] for row in findings for ref in self.traces[row["id"]]} - implementing
-            self.operations_by_module[node.key].append({"id": key, "title": label, "location": location,
+            record = {"id": key, "title": label, "location": location,
                 "findings": [row["id"] for row in findings], "implementing_source_members": sorted(implementing),
                 "additional_cited_members": sorted(supporting), "ownership_status": "source-supported candidate"
-                if implementing else "undetermined"})
+                if implementing else "undetermined",
+                "ownership_evidence": [{"path": path, "start": first, "end": last, **basis}
+                                       for (path, first, last), basis in sorted(ownership.items())]}
+            self.operations_by_module[node.key].append(record)
+            self.operation_records[location] = record
             for row in findings:
                 self.operation_links[node.key, row["id"]] = Link(location, label)
             self.assess(node, key, f"Operation: {label}", key, findings)
             content.append(f'<h4 id="{key}">{esc(label)}</h4>' + self.findings(findings, node))
         return "".join(content)
 
-    def rule_journeys(self, node, ids):
+    def rule_journeys(self, node, ids, *, unassigned=False):
         entries = []
         rule_data = []
         workflow_by_operation = defaultdict(list)
@@ -435,32 +504,49 @@ class BusinessSite:
             if operation and detail.get("site_topic") == "workflow" and detail.get("steps"):
                 workflow_by_operation[operation.href].append(ident)
         for row in self.doc["feature_associations"]:
-            if row["rule"] not in ids or row["program"] not in ids:
+            pair = row["rule"], row["program"]
+            if row["rule"] not in ids and row["program"] not in ids or unassigned and pair in self.journey_pairs:
                 continue
             ref = row["source"][0]
             source = self.cite(ref["path"], ref["start"])
             rule, program = self.finding_link(row["rule"]), self.finding_link(row["program"])
             operation = self.operation_links.get((node.key, row["rule"]))
             implementation_operation = self.operation_links.get((node.key, row["program"]))
-            if operation != implementation_operation:
-                operation = None
+            # A verified rule/program association may identify the implementation even
+            # when their authored operation labels differ.
+            operation = next((link for link in (operation, implementation_operation) if link and any(
+                evidence["path"] == ref["path"] and evidence["start"] <= ref["end"] and
+                ref["start"] <= evidence["end"] for evidence in self.operation_records[link.href]["ownership_evidence"])),
+                None)
             workflows = [ident for ident in workflow_by_operation[operation.href] if any(
                 evidence["path"] == ref["path"] and any(loc["role"] == "direct"
                     for loc in evidence.get("locations", [])) for evidence in self.traces[ident])] if operation else []
-            workflow = self.finding_link(workflows[0]) if len(workflows) == 1 else None
+            programme = self.claims[row["program"]].get("detail") or {}
+            decision = self.claims[row["rule"]].get("detail") or {}
+            embedded_workflow = bool(operation and programme.get("steps") and programme.get("outputs"))
+            workflow = self.finding_link(workflows[0]) if len(workflows) == 1 else program if embedded_workflow else None
             if not isinstance(workflow, Link):
                 workflow = None
             related_data = sorted({binding["target_path"] for binding in self.access[ref["path"]]
                                    if binding.get("target_path") and ref["start"] <= binding["line"] <= ref["end"]})
-            entries.append([operation or "Unresolved", workflow or "Unresolved", rule, program,
+            # An isolated formula may be maintained at its implementing block without an invented workflow.
+            workflow_required = not bool(decision.get("formula") and not decision.get("transitions"))
+            data_required = bool(decision.get("affected_data"))
+            entries.append([operation or "Unresolved", workflow or ("Unresolved" if workflow_required else "Not applicable"), rule, program,
                             self.member(ref["path"]), source])
             rule_data.extend([rule, self.member(path), source] for path in related_data)
             if all(isinstance(item, Link) for item in (rule, program, source)):
+                self.journey_pairs.add(pair)
                 self.journeys.append({"module": node.url, "operation": operation.href if operation else None,
                                       "workflow": workflow.href if workflow else None,
                                       "rule": rule.href, "processing_block": program.href,
                                       "program": f'{file_key(ref["path"])}.html', "source": source.href,
                                       "data": [f"{file_key(path)}.html" for path in related_data if path in self.members],
+                                      "rule_id": row["rule"], "program_finding": row["program"],
+                                      "requirements": {"module": not unassigned, "workflow": workflow_required, "data": data_required},
+                                      "entry_type": "technical reference" if unassigned else "business module",
+                                      "workflow_basis": "authored workflow" if len(workflows) == 1 else
+                                      "ordered steps in linked walkthrough" if embedded_workflow else None,
                                       "qualification": "linked source evidence; semantic path requires independent verification"})
         node.add(node.key + "_rule_program", "Rule-to-Program Traceability",
                  rows(["Operation", "Workflow", "Business rule", "Processing block", "File reference", "Direct source"],
@@ -483,7 +569,8 @@ class BusinessSite:
         reason = {
             "evidence qualified": "Source coordinates and required details exist. Independent accuracy remains unverified.",
             "incomplete": "Material detail or direct citation remains incomplete.",
-            "missing evidence": "No retained narrative addresses the requirement.",
+            "missing evidence": "Available source signals need authored documentation." if signals else
+            "Applicability and evidence availability remain undetermined.",
         }[status]
         self.contracts_assessed.append({
             "id": f"{node.key}:{topic}", "topic": topic, "expected_content": title,
@@ -492,7 +579,10 @@ class BusinessSite:
             "applicability": applicability, "source_signals": sorted(set(signals)),
             "missing_detail": missing, "requires_runtime_verification": topic in {"authorization", "operations", "performance", "integrations"},
             "independent_validation": "not validated",
-            "evidence_availability": "direct" if direct else "contextual" if claims or structural else "unknown",
+            "assessment": contract_assessment(status, applicability, present=bool(claims),
+                                              structural=structural, signals=signals, direct=bool(direct)),
+            "evidence_availability": "direct" if direct else "source signals available" if signals or structural
+            else "partial" if claims else "unknown",
             "claims": [row["id"] for row in claims], "required_detail": requirements,
         })
 
@@ -546,7 +636,7 @@ class BusinessSite:
         home = self.page("index", "Application Overview")
         name = next((claim.get("feature") for claim in self.by_section["overview"]
                      if (claim.get("detail") or {}).get("site_topic") == "primary_workflow" and claim.get("feature")), None)
-        primary = self.page("primary_module", f"Primary Application Module · {name}" if name else "Primary Application Module", home)
+        primary = self.page("primary_module", f"2. Primary Application Module · {name}" if name else "2. Primary Application Module", home)
         self.add_modules(home)
         modules = self.page("business_modules", "Business Module Index", primary)
         technical = self.page("technical_reference", "Application-wide Technical Reference", home)
@@ -561,6 +651,9 @@ class BusinessSite:
         self.structures(structures)
         self.files(files)
         self.references(technical)
+        for node, claim_ids in self.journey_scopes:
+            self.rule_journeys(node, claim_ids)
+        self.rule_journeys(technical, set(self.claims), unassigned=True)
         return self.pages
 
     def overview(self, node, primary, modules):
@@ -683,6 +776,7 @@ class BusinessSite:
                                              Link("maintenance-journeys.json", "Maintenance path audit")])}
         reference_claims = {"security": self.by_section["security"], "integration": self.by_section["interfaces"],
                             "summary": self.by_section["rules"] + self.by_section["database"],
+                            "programs": self.by_section["programs"],
                             "global": self.by_section["architecture"]}
         for key, title in CONTRACT["reference"]:
             self.assess(node, key, title, key, reference_claims.get(key, []),
@@ -897,6 +991,8 @@ def render_doxygen(site, root, doxygen, dot, assets):
 
     for page in pages.values():
         title = doxygen_title(page.title)
+        # Escape an initial section number so Doxygen renders it as heading text.
+        title = re.sub(r"^(\d+)\.(?= )", r"\1\\.", title)
         heading = f"@mainpage {title}" if page.key == "index" else f"@page {page.key} {title}"
         lines = ["/**", heading, ""]
         for key, title, body, level in page.sections:
@@ -945,9 +1041,15 @@ WARN_IF_UNDOCUMENTED = NO
     })
     assets["maintenance-journeys.json"] = encode({
         "entries": [{**journey, "structural_path_present": all(journey.get(key) for key in
-                    ("module", "operation", "workflow", "rule", "processing_block", "data", "program", "source"))}
+                    ("operation", "rule", "processing_block", "program", "source")) and
+                    all(journey.get(key) for key, required in journey["requirements"].items() if required)}
                     for journey in site.journeys],
         "end_to_end": "not validated",
+    })
+    assets["operation-ownership.json"] = encode({
+        "modules": [{"id": module["id"], "name": module["name"], "operations": module["operations"]}
+                    for module in site_model["modules"]],
+        "independent_semantic_validation": "not validated",
     })
     if not all(page.url in assets for page in pages.values()) or "navtreedata.js" not in assets:
         raise RuntimeError("Doxygen output is missing a page or the native navigation tree.")

@@ -52,6 +52,12 @@ def document_metrics(doc):
 def matches_case_claim(claim, case):
     """Only behavioral content can match a required outcome or contradiction."""
     detail = claim.get("detail") or {}
+    expected = case.get("expected_formula")
+    if expected is not None:
+        import re
+        tokens = lambda value: re.findall(r"[A-Za-z_][\w@$#]*|\d+(?:\.\d+)?|[^\s]", value.casefold())
+        if tokens(detail.get("formula") or "") != tokens(expected):
+            return False
     behavior = " ".join((claim["text"], *detail.get("steps", []), *detail.get("outputs", []),
                          *detail.get("exceptions", []), *(value for row in detail.get("branches", [])
                             for value in (row.get("condition"), row.get("action"), row.get("outcome")) if value))).casefold()

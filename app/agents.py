@@ -829,14 +829,16 @@ def contract_completion_contexts(discovery, sources, module_contexts, claims):
                 "gaps when a required field cannot be supported. Avoid duplicate findings."})
 
 
-def incomplete_walkthroughs(discovery, sources, findings, feedback, budget):
+def incomplete_walkthroughs(discovery, sources, findings, feedback, budget, *, limit=None):
     """Build bounded repair requests from uncovered executable responsibilities and lines."""
-    limit = max(0, min(32, int(os.getenv("A3_WALKTHROUGH_REFINEMENT_LIMIT", "8"))))
+    if limit is None:
+        limit = max(0, min(32, int(os.getenv("A3_WALKTHROUGH_REFINEMENT_LIMIT", "8"))))
     provisional = [{**row, "id": str(index)} for index, row in enumerate(findings)]
     incoming, outgoing = source_relationships(discovery)
     ledger = sorted(coverage_ledger(discovery, sources, provisional),
-                    key=lambda row: (not row["critical_candidate"], bool(row["walkthrough_claims"]), row["path"]))
-    for row in [item for item in ledger if not item["structurally_complete"]][:limit]:
+                    key=lambda row: (-sum(gap.get("materiality") == "critical" for gap in row["unresolved_locations"]),
+                                     not row["critical_candidate"], bool(row["walkthrough_claims"]), row["path"]))
+    for row in [item for item in ledger if item["classification"] not in {"Complete", "Substantially Complete"}][:limit]:
         path = row["path"]
         gaps = row["unresolved_locations"]
         support, _ = source_support(discovery, sources, path, incoming, outgoing, limit=min(2400, budget // 5))
@@ -856,8 +858,9 @@ def incomplete_walkthroughs(discovery, sources, findings, feedback, budget):
                 claims=[], related_members=list(dict.fromkeys(item["path"] for item in support)),
                 feedback=feedback, sections=["programs", "rules"], static_hints=gaps,
                 gaps=row["missing_responsibilities"],
-                scope=f"Targeted walkthrough refinement: {path}. Explain missing responsibilities and exact uncovered lines. "
-                      "Return only useful new or complementary findings. Cite each material branch, mutation or outcome directly.")
+                scope=f"Targeted walkthrough refinement: {path}. Explain missing material functional blocks with entry, "
+                      "rules, ordered work, calculations, outcomes and transaction effects where supported. "
+                      "Consolidate related statements into usable maintenance guidance and cite the precise supporting ranges.")
 
 
 async def targeted_reanalysis(contexts, cache, sources):
@@ -869,7 +872,7 @@ async def targeted_reanalysis(contexts, cache, sources):
     for context in contexts[:limit]:
         path = context.evidence[0]["path"]
         areas = {item["responsibility"] for item in context.static_hints} | set(context.gaps)
-        role = "A2" if areas and areas <= data else "A1"
+        role = "A2" if areas and (areas <= data or areas & data and not requests.get("A2") and requests.get("A1")) else "A1"
         sections = blueprint(role)[0]["sections"]
         if role == "A2":
             sections = [section for section in sections if section in data_sections]
@@ -896,7 +899,7 @@ async def targeted_reanalysis(contexts, cache, sources):
         allowed = {ref["id"] for ref in context.evidence}
         primary = context.evidence[0]["path"]
         findings = [row for row in findings_by_path[primary] if set(row["evidence"]) <= allowed]
-        expanded.append(context.model_copy(update={"claims": findings[:8]}))
+        expanded.append(context.model_copy(update={"claims": [*context.claims, *findings[:8]]}))
     return expanded, metrics_by_role
 
 
@@ -957,6 +960,117 @@ def application_synthesis_contexts(section, claims, sources, feedback, budget):
             "Return one distinct narrative for each topic supported by the supplied source, including material limitations. "
             "Cite the source directly. Do not produce taxonomy findings for this request."
         )})
+
+
+def evidence_gap_contexts(sources, findings, feedback, budget, *, limit):
+    """Retrieve affected members only and prioritize material unsupported assertions."""
+    from .semantic_recovery import positions
+
+    grouped = defaultdict(list)
+    for row in findings:
+        if row["section"] not in {"programs", "rules"} or positions(row, sources):
+            continue
+        for path in sorted({ref["path"] for key in row["evidence"]
+                            if (ref := sources.resolve(key)) and sources.paths[ref["path"]]["kind"] in PROGRAMS}):
+            grouped[path].append(row)
+    ranked = sorted(grouped.items(), key=lambda item: (
+        -sum((row.get("detail") or {}).get("kind") == "business policy" for row in item[1]),
+        -len(item[1]), item[0]))
+    for path, claims in ranked[:limit]:
+        # Preserve the assertions verbatim so a successful evidence-only repair keeps their IDs.
+        hints, selected, available = [], [], budget // 3
+        for row in claims:
+            hint = {"responsibility": "direct evidence", "section": row["section"], "text": row["text"],
+                    "module_candidate": row.get("feature"), "operation": (row.get("detail") or {}).get("subfunction")}
+            size = len(encode(hint))
+            if size <= available:
+                hints.append(hint)
+                selected.append(row)
+                available -= size
+        if not hints:
+            continue
+        cited = {key for row in selected for key in row["evidence"]}
+        refs, available = [], budget - sum(len(encode(hint)) for hint in hints)
+        for span in sorted(sources.spans(path), key=lambda item: (item["id"] not in cited, item["start"])):
+            size = len(encode(span))
+            if size <= available:
+                refs.append(span)
+                available -= size
+        if refs:
+            yield AgentContext(evidence=sorted(refs, key=lambda ref: ref["start"]), claims=[],
+                feedback=feedback, sections=["programs", "rules", "batch", "interfaces", "database"],
+                static_hints=hints, scope=f"Source evidence and maintenance contract refinement for {path}. "
+                "For each unchanged assertion you can directly prove, repeat its exact text and section and supply direct "
+                "coordinates, separating any declaration or caller evidence. If unsupported, report it as a gap. "
+                "Write a separate finding only for source-supported business operations, calculations, workflows, reporting, "
+                "interfaces, or actionable diagnostics that are materially missing. Use a consistent business-oriented "
+                "subfunction, source-backed owner, related_unit_headings, and the appropriate detail.site_topic.")
+
+
+def refine_material_documentation(discovery, preceding, feedback, cache, sources, revision, prior_document=None):
+    from .semantic_recovery import carry_previous, score
+
+    if AGENT_RUNTIME != "direct" or sources is None:
+        raise ValueError("Material refinement requires the direct hybrid runtime and original source evidence.")
+    started = time.monotonic()
+    existing = preceding["claims"]
+    restored, recovery = carry_previous(existing, prior_document, sources)
+    retained = [*existing, *restored]
+    limit = max(0, min(8, int(os.getenv("IBMI_MATERIAL_REPAIR_LIMIT", "4"))))
+    budget = semantic_context_budget()
+    contexts = list(incomplete_walkthroughs(discovery, sources, retained, feedback, budget, limit=limit))
+    contexts.extend(evidence_gap_contexts(sources, retained, feedback, budget, limit=limit - len(contexts)))
+    before = score(discovery, sources, existing)
+    inherited = score(discovery, sources, retained)
+    if not contexts:
+        raise ValueError("No eligible material gaps are available for this refinement pass.")
+    async def refine():
+        async with asyncio.timeout(max(120, min(2400, int(os.getenv("IBMI_MATERIAL_REPAIR_SECONDS", "900"))))):
+            scoped, analysts = await targeted_reanalysis(contexts, cache, sources)
+            outputs, metrics, _ = await author_batches(scoped, cache, sources)
+            return outputs, metrics, analysts
+    try:
+        outputs, metrics, analysts = asyncio.run(refine())
+    except TimeoutError as exc:
+        raise DirectModelError("The bounded material repair reached its execution limit.") from exc
+    alternatives = [{**row, "id": f"R{revision}-material-{index:05d}"}
+                    for index, row in enumerate((row for output in outputs for row in output["claims"]), 1)]
+    # Existing findings stay in place. Only new assertions with original evidence enter the draft.
+    from .semantic_recovery import contradicts, positions, repair_direct_mapping
+
+    def fingerprint(row):
+        return row["section"], " ".join(row["text"].casefold().split())
+
+    fingerprints = defaultdict(list)
+    for index, row in enumerate(retained):
+        fingerprints[fingerprint(row)].append(index)
+    accepted, conflicts, repaired = [], [], []
+    for row in alternatives:
+        key = fingerprint(row)
+        matches = fingerprints.get(key)
+        if matches and len(matches) == 1 and not positions(retained[matches[0]], sources):
+            index = matches[0]
+            if replacement := repair_direct_mapping(retained[index], row, sources):
+                retained[index] = replacement
+                repaired.append(replacement["id"])
+        elif key not in fingerprints and positions(row, sources):
+            if contradicts(row, [*retained, *accepted], sources):
+                conflicts.append(row["id"])
+                continue
+            accepted.append(row)
+            fingerprints[key] = []
+    result = dict(preceding)
+    result.update(claims=[*retained, *accepted],
+                  gaps=list(dict.fromkeys([*preceding["gaps"], *(gap for output in outputs for gap in output["gaps"])])),
+                  metrics={**metrics, "agent": "A3", "runtime": DIRECT_RUNTIME,
+                           "targeted_reanalysis": analysts, "duration_ms": round((time.monotonic() - started) * 1000),
+                           "material_refinement": {"before": before, "after_preservation": inherited,
+                                "after": score(discovery, sources, [*retained, *accepted]), "accepted": len(accepted),
+                                "selected_members": len(contexts), "contradictions_rejected": conflicts,
+                                "direct_evidence_repaired": repaired,
+                                "archived_recovery": recovery}})
+    return result
+
 
 
 def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, section=None):

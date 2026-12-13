@@ -258,15 +258,32 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
                   for loc in ref.get("locations", []))}
         len_direct = sum(c["id"] in direct for c in strict)
         summary["gates"]["program_rule_direct_evidence"] = {
-            "status": "NOT APPLICABLE" if not strict else "PASS" if len_direct == len(strict) else "FAIL",
-            "numerator": len_direct, "denominator": len(strict), "target": 1,
+            "status": "NOT APPLICABLE" if not strict else "PASS" if len_direct / len(strict) >= .9 else "FAIL",
+            "numerator": len_direct, "denominator": len(strict), "target": .9,
             "method": "Retained program or rule findings with validated direct source coordinates."}
         for key, rows in (("program_responsibilities", ledger), ("critical_candidate_responsibilities",
                             [row for row in ledger if row["critical_candidate"]])):
-            covered = sum(row["structurally_complete"] for row in rows)
-            summary["gates"][key] = {"status": "NOT APPLICABLE" if not rows else "PASS" if covered == len(rows) else "FAIL",
-                                     "numerator": covered, "denominator": len(rows), "target": 1,
-                                     "method": "Walkthroughs with direct citations over source-derived responsibilities and locations."}
+            if key == "critical_candidate_responsibilities":
+                covered = sum(row["classification"] == "Complete" and
+                              row["material_covered"] == row["material_applicable"] for row in rows)
+            else:
+                covered = sum(row["classification"] in {"Complete", "Substantially Complete"} for row in rows)
+            summary["gates"][key] = {"status": "NOT APPLICABLE" if not rows else "PASS" if covered / len(rows) >= (
+                                         1 if key == "critical_candidate_responsibilities" else .9) else "FAIL",
+                                     "numerator": covered, "denominator": len(rows),
+                                     "target": 1 if key == "critical_candidate_responsibilities" else .9,
+                                     "method": "All material responsibilities in critical candidates."
+                                     if key == "critical_candidate_responsibilities" else
+                                     "Complete and substantially complete programs under functional-block validation."}
+        for name, rows, target in (("material_blocks",
+                [block for row in ledger for block in row["functional_blocks"] if block["materiality"] in {"critical", "significant"}], .9),
+                ("critical_material_blocks", [block for row in ledger for block in row["functional_blocks"]
+                                              if block["materiality"] == "critical"], 1)):
+            covered = sum(row["covered"] for row in rows)
+            summary["gates"][name] = {"status": "NOT APPLICABLE" if not rows else "PASS" if covered / len(rows) >= target else "FAIL",
+                                      "numerator": covered, "denominator": len(rows), "target": target,
+                                      "method": "Evidence-qualified functional blocks, independent accuracy tracked separately."}
+        summary["program_classifications"] = dict(Counter(row["classification"] for row in ledger))
     doc["risk_register"] = risk_register(doc, rejected, provenance)
     doc["risk_groups"] = consolidate_risks(doc["risk_register"], features)
     summary["risk_groups"] = len(doc["risk_groups"])
@@ -636,12 +653,86 @@ def package(doc, snapshot=None):
         doc["quality"]["site"] = {"pages": len(site.pages), "business_modules": len(site.modules),
                                   "file_references": len(members), "browsable_members": len(sources)}
         doc["quality"]["site"]["contract_statuses"] = dict(Counter(row["status"] for row in site.contracts_assessed))
-        doc["quality"]["site"]["partial_maintenance_journeys"] = len(site.journeys)
+        journeys = json.loads(assets["maintenance-journeys.json"])["entries"]
+        complete_paths = sum(row["structural_path_present"] for row in journeys)
+        doc["quality"]["site"]["partial_maintenance_journeys"] = len(journeys) - complete_paths
+        doc["quality"]["site"]["complete_maintenance_journeys"] = complete_paths
         doc["quality"].setdefault("gates", {})["internal_links"] = {
             "status": "PASS", "numerator": doc["quality"]["validated_links"],
             "denominator": doc["quality"]["validated_links"], "target": 1,
             "method": "Local asset and anchor validation across Doxygen HTML pages.",
         }
+        gates = doc["quality"]["gates"]
+        claims = {row["id"]: row for section in doc["sections"] for row in section["claims"]}
+        traces = {row["claim_id"]: row["evidence"] for row in doc["traceability"]}
+        critical_blocks = defaultdict(list)
+        for row in doc.get("source_coverage_ledger", []):
+            critical_blocks[row["path"]].extend(block for block in row["functional_blocks"]
+                                                if block["materiality"] == "critical")
+        modules = defaultdict(list)
+        for module in site.modules:
+            for ident in module["claims"]:
+                modules[ident].append(module["name"])
+        critical_rules, supported_rules, missing_direct = set(), set(), []
+        for ident, claim in claims.items():
+            if claim["section"] not in {"programs", "rules"}:
+                continue
+            detail = claim.get("detail") or {}
+            refs = traces.get(ident, [])
+            direct = [(ref["path"], loc) for ref in refs for loc in ref.get("locations", []) if loc["role"] == "direct"]
+            critical = claim["section"] == "rules" and (
+                detail.get("kind") == "business policy" or any(
+                    loc["start"] <= block["end"] and block["start"] <= loc["end"]
+                    for path, loc in direct for block in critical_blocks[path]))
+            if critical:
+                critical_rules.add(ident)
+                if direct:
+                    supported_rules.add(ident)
+            if not direct:
+                missing_direct.append({"id": ident, "section": claim["section"],
+                    "program_candidates": sorted({ref["path"] for ref in refs
+                                                  if ref["path"] in site.members and site.members[ref["path"]]["kind"] in PROGRAMS}),
+                    "modules": sorted(modules[ident]), "operation_candidate": detail.get("subfunction"),
+                    "materiality": "critical" if critical else "undetermined",
+                    "evidence": [{key: ref[key] for key in ("id", "path", "start", "end", "verification", "locations") if key in ref}
+                                 for ref in refs],
+                    "diagnosis": "Existing citations have no verified direct implementation location.",
+                    "source_sufficiency": "requires semantic review"})
+        assets["direct-evidence-gaps.json"] = encode({"findings": missing_direct,
+            "coverage": gates.get("program_rule_direct_evidence"), "independent_semantic_validation": "not validated"})
+        complete_rules = {row["rule_id"] for row in journeys if row["structural_path_present"]}
+        if doc.get("source_coverage_ledger") is not None:
+            for name, passed, overall in (
+                ("critical_rule_evidence", supported_rules, critical_rules),
+                ("critical_rule_maintenance_journeys", complete_rules & critical_rules, critical_rules),
+            ):
+                gates[name] = {"status": "NOT APPLICABLE" if not overall else "PASS" if passed == overall else "FAIL",
+                    "numerator": len(passed), "denominator": len(overall), "target": 1,
+                    "unmet_claims": sorted(overall - passed),
+                    "method": "Business policy findings and rules tied to directly observed critical functional blocks."}
+        blocking_names = {"critical_candidate_responsibilities", "critical_material_blocks", "blocking_findings",
+                          "internal_links", "documentation_coverage", "program_rule_direct_evidence",
+                          "material_blocks", "program_responsibilities", "critical_rule_evidence",
+                          "critical_rule_maintenance_journeys"}
+        release_blockers = sorted(name for name in blocking_names if gates.get(name, {}).get("status") == "FAIL")
+        if doc.get("rules") and not complete_paths:
+            release_blockers.append("No complete rule-to-source maintenance path")
+        release_report = {"readiness": "Not Ready" if release_blockers else "Maintenance Draft - Structurally Complete",
+                          "blocking_deficiencies": release_blockers, "complete_structural_journeys": complete_paths,
+                          "independent_semantic_validation": "not validated", "sme_approval": "pending",
+                          "warnings": ["Native runtime and external bindings require verification."],
+                          "assessment_scope": {"readiness": "structural review", "native_runtime": "not validated",
+                                               "independent_semantic_validation": "not validated",
+                                               "sme_approval": "pending"},
+                          "unresolved_evidence": len(missing_direct),
+                          "gate_results": {key: gates[key] for key in sorted(blocking_names & gates.keys())},
+                          "functional_classifications": doc["quality"].get("program_classifications", {}),
+                          "missing_material": [{"path": row["path"], "blocks": row["unresolved_locations"]}
+                                               for row in doc.get("source_coverage_ledger", []) if row["unresolved_locations"]],
+                          "nonmaterial_location_count": sum(len(row.get("nonmaterial_locations", []))
+                              for row in doc.get("source_coverage_ledger", []))}
+        doc["quality"]["release_quality"] = release_report
+        assets["release-quality.json"] = encode(release_report)
         assets["documentation.json"] = encode(doc)
         assets["bundle-manifest.json"] = encode({"source_sha256": doc["source_sha256"], **doc.get("provenance", {}),
             "files": [{"path": name, "bytes": len(data), "sha256": digest(data)}

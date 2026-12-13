@@ -128,8 +128,19 @@ def decision(store, project, args, actor):
     elif args.command == "rerun":
         if args.automatic and not (args.item or args.comment.strip()):
             raise Conflict("Provide a comment or feedback item for automatic rework.")
+        section = getattr(args, "section", None)
         payload.update(action="rerun", phase=args.phase, routing="feedback" if args.automatic else "manual",
-                       feedback_ids=args.item, feedback=args.comment, section=getattr(args, "section", None))
+                       feedback_ids=args.item, feedback=args.comment, section=section)
+        if args.preserve_draft:
+            if MODE != "local" or args.phase != "documentation" or section != "material-gaps":
+                raise Conflict("Preserving an earlier bundle requires local material-gap refinement.")
+            from .semantic_recovery import previous_document
+            from .store import digest, encode
+            previous = previous_document(args.preserve_draft, run["source"]["sha256"])
+            raw = encode(previous)
+            key = f'{project["id"]}/{run["id"]}/recovery/{digest(raw)}.json'
+            store.put(key, raw)
+            payload["preservation_key"] = key
     else:
         payload.update(action=args.command, expected_revision=getattr(args, "revision", None) or revision)
     return submit_decision(store, project, args.timeout, payload)
@@ -289,8 +300,9 @@ def parser():
             method.add_argument("--automatic", action="store_true")
             sub.add_argument("--comment", default="")
             sub.add_argument("--item", action="append", default=[])
-            sub.add_argument("--section", choices=[key for key in TITLES if key not in {"traceability", "quality"}],
-                             help="Regenerate one authored section with --phase documentation")
+            sub.add_argument("--section", choices=[*[key for key in TITLES if key not in {"traceability", "quality"}], "material-gaps"],
+                             help="Regenerate one authored section or refine material gaps with --phase documentation")
+            sub.add_argument("--preserve-draft", type=Path, help="Reuse compatible same-source findings from an archived draft")
         if name == "resume":
             sub.add_argument("--interactive", action="store_true")
             sub.add_argument("--port", type=int)
