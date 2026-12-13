@@ -1,0 +1,84 @@
+# Azure model execution and deployment
+
+## Direct Azure OpenAI
+
+The CLI and Durable Functions run the same Microsoft Agent Framework roles, prompts, structured schemas, and evidence lookup tool. In direct mode they call Azure OpenAI Responses v1 on the model resource. The workflow retains deterministic discovery, citation validation, the SME gate, versioned artifacts, and approval before publication. Direct mode removes per-role hosting, routing, and session permissions. Azure model access, network policies, quota, and the selected deployment still apply.
+
+| Required setting | Where to find it |
+|---|---|
+| `AZURE_OPENAI_ENDPOINT` | Copy the parent resource endpoint from **Azure Portal → as-400-proj → Keys and Endpoint → Foundry** (or copy the OpenAI resource endpoint from the OpenAI tab). Example `https://as-400-proj.services.ai.azure.com`. The client adds `/openai/v1/`; the endpoint can already include that suffix. |
+| Deployments | In Foundry **Build → Models**, deploy Azure OpenAI `gpt-5-mini` under that exact name for A1–A3. The CLI rejects other deployment settings. Confirm the underlying model in Foundry for any deployment created outside Terraform. |
+| Inference credential | Use a model-resource key for local execution, or sign in with Azure CLI as an identity with **Cognitive Services OpenAI User** for keyless inference. Terraform provisions the keyless permission for the workflow identity. |
+
+Use `APP_MODE=local` and `AGENT_RUNTIME=direct` in the ignored `config/.env`. Both deployments use the same model resource endpoint. The client accepts the full `/openai/v1/responses` URL. A resource key authenticates inference without an Azure CLI sign-in. [Azure OpenAI Responses authentication](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/responses?view=rest-microsoft-foundry-v1#authentication)
+
+The model assignments are fixed for direct runs. Source size is managed with member and dependency grouping, section-sized authoring requests, and review batches. Evaluate any proposed model change against an SME-labeled sample and obtain explicit approval before changing the assignments.
+
+The CLI reports tokens consumed by each role. There is no application-level output token cap or overall pipeline token budget. Each direct request disables automatic input truncation, and the application processes source and findings in batches. If Azure returns incomplete output or reports an oversized request, the pipeline can split a batch and retry. Azure's deployment limits and quotas still apply.
+
+Claude remains a candidate for the same source-understanding benchmark. Its Foundry Messages API requires a compatible MAF provider and an approved deployment, region, and data-processing boundary. The current verification path uses the configured Azure OpenAI deployments. [MAF Anthropic provider](https://learn.microsoft.com/agent-framework/agents/providers/anthropic) · [Claude hosting options](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/claude-models-hosting-comparison)
+
+For a workstation POC with key authentication enabled on the model resource, set `AZURE_OPENAI_API_KEY` in the local shell using a masked prompt. The CLI uses the key for that shell session. The deployed Azure workflow still uses managed identity.
+
+```powershell
+$key = Read-Host 'Azure OpenAI API key' -AsSecureString
+$env:AZURE_OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', $key).Password
+Remove-Variable key
+.\.venv\Scripts\python.exe -m app.cli check-model
+```
+
+After the run, clear the shell variable with `Remove-Item Env:AZURE_OPENAI_API_KEY`.
+
+Install Azure CLI separately from the application's Python virtual environment. Its Python package pins different Azure SDK versions. Put the standalone Azure CLI on PATH ahead of any CLI installed in the virtual environment. [Azure CLI for Windows](https://learn.microsoft.com/cli/azure/install-azure-cli-windows)
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+az login --tenant '<tenant ID>'
+.\.venv\Scripts\python.exe -m app.cli check-model
+.\.venv\Scripts\python.exe -m app.cli run sourcefiles.zip --name 'VALIDATIONRUN-DIRECT' --timeout 7200
+$project = '<project ID printed by run>'
+.\.venv\Scripts\python.exe -m app.cli status $project
+.\.venv\Scripts\python.exe -m app.cli export $project direct-draft-v1.zip --draft 1
+.\.venv\Scripts\python.exe -m app.cli approve $project --revision 1
+.\.venv\Scripts\python.exe -m app.cli publish $project
+.\.venv\Scripts\python.exe -m app.cli serve $project --port 8001
+```
+
+The evidence phase has no Azure model dependency. Earlier Terraform deployments can remain provisioned until independently retired.
+
+Start the ZIP run after `check-model` succeeds for A1–A4. This check sends only a built-in fixture, validates structured responses, and requires nonzero token usage for every role. Confirm the new run's source hash, deployment names, positive request counts, and token totals under `quality.model_execution.roles` in `status` and `documentation.json`. Approve only after reviewing the exported draft. Use `status` to select the actual revision after a retry or rework.
+
+The Azure pipeline builds the workflow and processing images and provisions the model deployment with Terraform. Historical Hosted Agent records and exported bundles remain readable. When upgrading an existing Azure environment, review the Terraform plan for removal of obsolete Hosted Agent role assignments and use a direct-capable image for rollback.
+
+## Stage approved source on the operator VM or VDI
+
+Use a scoped read-only account and an independently verified host key. The optional CLI staging command uses the platform OpenSSH client with a pinned known_hosts file. It downloads the specifically approved export directory to a fresh local folder, validates the resulting snapshot limits, and hands off the folder to the job. Use the existing mapped folder directly when the customer already provides a managed transfer route.
+
+```text
+python -m app.cli stage --host approved-export-host --user source-reader   --remote /exports/application --destination /mnt/staging/application   --identity /secure/ssh-key --known-hosts /secure/approved-known-hosts
+python -m app.cli run /mnt/staging/application --name "IBM i Application"
+```
+
+On Windows, pass the corresponding local paths and PowerShell line continuation if needed. SSH keys live on the authorized operator machine under the customer's credential controls. If Key Vault is required, use the customer's approved retrieval procedure to expose the key to that machine. A directory copy uses the OpenSSH SFTP subsystem and standard recursive download behavior. Confirm server permissions, transfer completeness, read-only mount semantics, and path/network policies for each customer deployment. [OpenSSH SFTP](https://man.openbsd.org/sftp) · [OpenSSH host verification](https://man.openbsd.org/ssh_config#StrictHostKeyChecking)
+
+## Headless Azure deployment
+
+Terraform provisions the workflow Function App, processing job, separate artifact and Durable storage, ACR, Azure OpenAI models, and monitoring. The operator VM or VDI and its source mount are supplied by the customer. For private deployment, supply approved subnets, endpoint zones, routing, and egress. Production requires a private-network configuration.
+
+1. Provision the environment-specific Terraform state account and configure the federated Azure DevOps connection and environment approval checks. Grant the deployment identity state access, resource and RBAC provisioning, and ACR push access.
+2. Use the approved operator VM's user-assigned identity for `operator_client_id` and `operator_principal_id`. Terraform grants it Blob and Table access to stage runs and retrieve outputs. This identity is a trusted operator, with direct data-plane privileges. Restrict operating-system access to approved operators and SMEs and keep audit records.
+3. Register the workflow API with a single-tenant Entra Application ID URI and the application role `Workflow.Invoke` for applications. Assign that role to the operator identity. The Function checks the tenant, audience, caller, and role. It attributes CLI decisions to the authenticated principal.
+4. Configure the VM with `APP_MODE=azure`, `AZURE_CLIENT_ID`, `ARTIFACT_ACCOUNT`, `WORKFLOW_URL`, and `WORKFLOW_AUDIENCE` and install `requirements.txt`. Use Terraform outputs for the artifact account and Function URL. The CLI stages source and submits decisions. Durable Functions owns phase execution and the approval gate.
+5. Verify model availability and capacity. Terraform grants the workflow managed identity **Cognitive Services OpenAI User** on the model resource.
+
+### Configuration you supply
+
+| Run mode | Values and authentication |
+|---|---|
+| Deterministic localhost | Use the defaults. Source ZIP or folder and the rendering tools are local inputs. |
+| Local CLI with direct Azure models | Set `AGENT_RUNTIME=direct` and `AZURE_OPENAI_ENDPOINT`. Configure either Entra inference access or a local resource key. |
+| Azure operator VM | Set `APP_MODE=azure`, `AZURE_CLIENT_ID`, `ARTIFACT_ACCOUNT`, `WORKFLOW_URL`, and `WORKFLOW_AUDIENCE`. Use the assigned VM managed identity. |
+
+The deployment injects workflow, storage, and model settings into the relevant services. The sample `config/.env.example` contains the workstation direct-runtime values. Azure authentication uses identity tokens and federation. For SSH intake, provide a path to the credential on the operator VM through your approved secret retrieval process. [Microsoft Foundry authentication](https://learn.microsoft.com/azure/foundry/concepts/authentication-authorization-foundry)
+
+Live customer SSH/VDI access, Durable Functions recovery, the Container Apps job handoff, and private networking remain deployment acceptance checks.

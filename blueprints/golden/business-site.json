@@ -1,0 +1,60 @@
+{
+  "schema": "ibmi-business-reference/1.2",
+  "required_detail": {
+    "authorization": ["preconditions", "limitations"],
+    "primary_workflow": ["trigger", "steps", "outputs"],
+    "workflow": ["trigger", "steps", "branches", "outputs"],
+    "behaviour": ["purpose", "steps", "outputs"],
+    "user_actions": ["trigger", "steps", "outputs"],
+    "data_flow": ["inputs", "lineage", "outputs"],
+    "exchange": ["inputs", "lineage", "outputs", "exceptions"],
+    "database": ["affected_data", "steps"],
+    "validation": ["trigger", "preconditions", "branches"],
+    "calculations": ["formula", "inputs", "steps", "outputs"],
+    "integrations": ["inputs", "outputs", "exceptions"],
+    "errors": ["branches", "diagnostics"],
+    "operations": ["trigger", "steps", "exceptions"]
+  },
+  "overview": [
+    ["background", "1.1 Background"],
+    ["features", "1.1.1 Key Features"],
+    ["authorization", "1.1.2 Authentication and Authorization"],
+    ["primary_workflow", "1.1.3 Workflow for the Primary Business Process"],
+    ["purpose", "1.2 Purpose of Documentation"],
+    ["hierarchy", "1.3 Application and Business Functionality Hierarchy"],
+    ["personas", "1.4 User Personas and Actors"]
+  ],
+  "primary": [
+    ["overview", "2.1 Overview"], ["scope", "2.1.1 Scope of the Primary Module"],
+    ["workflow", "2.2 Workflow of the Primary Module"], ["behaviour", "2.3 Functional Behaviour"],
+    ["summary", "2.4 Workflow Summary"]
+  ],
+  "functional": [
+    ["functionalities", "Functionalities"], ["operations_catalogue", "Core Business Functions and Operations"],
+    ["user_actions", "Fields and User Actions"],
+    ["workflow", "Workflow of the Module"], ["programs", "Key Files and Programs Involved"],
+    ["records", "Interface Files and Record Structures"], ["navigation_diagram", "Navigation Logic Diagram"],
+    ["navigation", "Navigation Flow"], ["data_flow", "Data Flow and Interactions"],
+    ["business_features", "Module-Specific Business Features"]
+  ],
+  "technical": [
+    ["architecture", "Module System Architecture"], ["architecture_explanation", "Architecture Explanation"],
+    ["dependencies", "File Dependency Diagram"], ["dependency_explanation", "Dependency Explanation"],
+    ["invocations", "Program and Procedure Invocation"], ["database_diagram", "Database Interaction Diagram"],
+    ["database", "Database Operations and Schema"], ["validation", "Validation Rules and Implementation"],
+    ["calculations", "Business Logic and Calculations"], ["integrations", "Services and Integrations"],
+    ["exchange", "Detailed Data Exchange and Processing"], ["errors", "Error Handling and Logging"],
+    ["operations", "Batch and Operational Information"], ["reporting", "Reporting"],
+    ["performance", "Performance Considerations"], ["routines", "Stored Procedures and Callable Routines"],
+    ["summary", "Module Summary"]
+  ],
+  "reference": [
+    ["global", "Global Program and Database Routine Overview"],
+    ["programs", "Program and Procedure References"],
+    ["routines", "Stored Procedure and Callable Routine Reference"],
+    ["mapping", "Program-to-Routine Mapping Matrix"], ["summary", "Technical Reference Summary"],
+    ["maintenance", "Maintenance Guidelines"], ["integration", "Integration Module References"],
+    ["naming", "Naming Conventions and Standards"], ["security", "Security and Access"],
+    ["conclusion", "Conclusion"]
+  ]
+}
