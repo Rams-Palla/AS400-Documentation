@@ -80,6 +80,8 @@ def evaluate(bundle, source, reference):
         runbook = {(row["path"], row["line"]) for row in model.get("reconciliation_queries", [])}
         available = set(manual.namelist())
         native_site = {row["path"]: row for row in json.loads(manual.read("site-model.json"))["files"]} if "site-model.json" in available else {}
+        journeys = (json.loads(manual.read("maintenance-journeys.json"))["entries"]
+                    if "maintenance-journeys.json" in available else [])
         cite = defaultdict(list)
         claims = {claim["id"]: claim for section in doc["sections"] for claim in section["claims"]}
         for row in doc["traceability"]:
@@ -150,8 +152,14 @@ def evaluate(bundle, source, reference):
                 checks["all_material_sources_linked"] = all(bool(relevant_ids & ids) for ids in direct_by_ref)
             supported_rules = [claim["id"] for claim in relevant if claim["section"] == "rules"]
             if case.get("require_rule_navigation"):
-                checks["function_rule_block_navigation"] = any(row["rule"] in supported_rules and row.get("source")
-                                                                 for row in doc.get("feature_associations", []))
+                anchored_journey = any(row["rule_id"] in supported_rules and row.get("structural_path_present")
+                    and any(path in native_site and native_site[path]["source"] and
+                            row["source"] == f'{native_site[path]["source"]}#L{line}'
+                            for path, line in pinpointed[row["rule_id"]]) for row in journeys)
+                checks["function_rule_block_navigation"] = anchored_journey or any(
+                    row["rule"] in supported_rules and any(
+                        (ref["path"], ref["start"]) in pinpointed[row["rule"]] for ref in row.get("source", []))
+                    for row in doc.get("feature_associations", []))
             if case.get("require_diagnostics"):
                 checks["scenario_diagnostics"] = any(set(site.get("rules", []) + site.get("programs", [])) & relevant_ids
                     and site.get("guidance", {}).get("diagnostics") and any(site["path"] == ref["path"]

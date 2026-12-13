@@ -209,7 +209,8 @@ def developer_index(doc, snapshot):
                 condition = re.search(r"\b(?:IF|ELSEIF)\s+([^;]+);\s*$", prefix, re.I)
                 program["counter_sites"].append({"line": line, "name": counter[1], "amount": int(counter[2]),
                                                  "condition": condition[1] if condition else None})
-        for site in result_sites(path, lines, kind):
+        result_branches = list(result_sites(path, lines, kind))
+        for site in result_branches:
             direct = {trace["claim_id"] for trace, ref in traced[path]
                       if ref["start"] <= site["result_line"] <= ref["end"] and
                       (claims[trace["claim_id"]]["semantic_review"] in {"supported", "not validated"} and any(
@@ -225,9 +226,41 @@ def developer_index(doc, snapshot):
             site["programs"] = sorted({ident for ident in direct if claims[ident]["section"] == "programs"} |
                                       {unit for rule in site["rules"] for unit in associations_by_rule[rule]})
             site["features"] = sorted({features_by_claim[ident] for ident in direct if ident in features_by_claim})
-            details = [claims[ident].get("detail") or {} for ident in sorted(direct)]
-            site["guidance"] = {key: list(dict.fromkeys(value for detail in details for value in detail.get(key, [])))
-                                for key in ("diagnostics", "recovery", "maintenance_impact")}
+            site["guidance"] = {key: [] for key in ("diagnostics", "recovery", "maintenance_impact")}
+            site["contextual_guidance"] = {key: [] for key in site["guidance"]}
+            site["guidance_claims"] = []
+            for ident in sorted(direct):
+                detail = claims[ident].get("detail") or {}
+                cited = [item for trace, ref in traced[path] if trace["claim_id"] == ident
+                         for item in ref.get("locations", []) if item["role"] == "direct"]
+                possible = [branch for branch in result_branches if any(
+                    loc["start"] <= branch["result_line"] <= loc["end"] for loc in cited)]
+                recorded = False
+                for key, values in site["guidance"].items():
+                    for value in detail.get(key, []):
+                        named = [branch for branch in possible if re.search(
+                            r"(?<![\w-])" + re.escape(branch["code"]) + r"(?![\w-])", value, re.I)]
+                        same_site = len(possible) <= 1 or named == [site]
+                        sql_condition = bool(re.search(r"\bSQL(?:CODE|STATE)\b", site["condition"], re.I))
+                        sql_only = bool(re.search(r"\bSQL(?:CODE|STATE|\s+(?:error|failure))\b", value, re.I))
+                        if (same_site or sql_condition and sql_only and (not named or site in named)) and not (
+                            sql_only and not sql_condition and len(possible) > 1
+                        ):
+                            recorded = True
+                            if value not in values:
+                                values.append(value)
+                        elif not named and not sql_only and value not in site["contextual_guidance"][key]:
+                            site["contextual_guidance"][key].append(value)
+                if recorded:
+                    site["guidance_claims"].append(ident)
+            for key, values in site["guidance"].items():
+                site["contextual_guidance"][key] = [
+                    value for value in site["contextual_guidance"][key] if value not in values]
+            if calculation := site.get("calculator"):
+                operands = ", ".join(calculation["inputs"])
+                site["guidance"]["diagnostics"].append(
+                    f'Inspect {operands} and {calculation["limit"]} before this comparison. '
+                    f'Check whether the observed values satisfy {site["condition"]}.')
             program["outcomes"].append(site["id"])
             model["troubleshooting"].append(site)
         if kind == "CL":

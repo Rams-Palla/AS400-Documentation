@@ -14,6 +14,109 @@ EVIDENCE_ID = re.compile(r"S([a-f0-9]{32})-(\d{1,8})")
 SPAN_BYTES = 1600
 
 
+def scoped_security_observation(claim):
+    detail = claim.get("detail") or {}
+    locations = detail.get("evidence_locations", [])
+    return (claim["section"] == "rules" and claim.get("certainty") == "inferred"
+            and detail.get("site_topic") == "security" and detail.get("capability_type") == "operational"
+            and bool(detail.get("limitations")) and bool(locations)
+            and all(loc["role"] == "context" for loc in locations)
+            and not any(detail.get(key) for key in ("steps", "branches", "transitions", "formula")))
+
+
+def declaration_support(claim, ref, member, lines):
+    """Check a callable declaration claim against the member's parsed signature."""
+    from .maintenance import member_declarations
+
+    text = claim["text"]
+    if (claim["section"] != "programs" or claim.get("certainty") != "observed"
+            or (claim.get("detail") or {}).get("kind") != "interface"
+            or not re.search(r"\b(?:signature|prototype|parameters?)\b", text, re.I)
+            or not re.search(r"\b" + re.escape(member["member"]) + r"\b", text, re.I)
+            or re.search(r"\b(?:calls|invokes|executes|validates|reads|writes|inserts|updates|deletes|commits)\b", text, re.I)):
+        return []
+    declarations = [loc for loc in ref["locations"] if loc["role"] == "declaration"]
+    if not declarations:
+        return []
+    _, contracts, _ = member_declarations(member, lines, [])
+    matches = []
+    for contract in contracts:
+        params = contract["parameters"]
+        matched = []
+        for parameter in params:
+            if not parameter["type"]:
+                continue
+            pattern = rf'(?<![\w@$#]){re.escape(parameter["name"])}[\s(:]+{re.escape(parameter["type"])}(\s+const\b)?'
+            mention = re.search(pattern, text, re.I)
+            if mention and (not mention[1] or parameter["passing"] == "Read-only reference"):
+                matched.append(parameter)
+        if contract["kind"] == "Prototype" or not params or len(matched) != len(params):
+            continue
+        first = contract["line"]
+        last = max(first, *(param["line"] for param in params))
+        if any(loc["start"] <= first <= last <= loc["end"] for loc in declarations):
+            matches.append({"start": first, "end": last, "role": "declaration"})
+    return matches
+
+
+def caller_locations(claim, span, location, member, lines, facts):
+    """Locate a quoted invocation that the assertion attributes to its executing member."""
+    narrative = claim["text"]
+    if claim.get("certainty") != "observed" or not re.search(
+        r"\b" + re.escape(member) + r"\b[^.]{0,100}\b(?:calls?|invokes?)\b", narrative, re.I
+    ):
+        return []
+
+    def compact(value):
+        return re.sub(r"\s+", "", value.casefold())
+
+    result = []
+    for fact in facts:
+        line = fact["start"]
+        if (fact["path"] != span["path"] or fact["category"] not in {"program invocation", "program call"}
+                or not location["start"] <= line <= location["end"]):
+            continue
+        statement = lines[line - 1].strip().removesuffix(";")
+        if not re.fullmatch(r"\w+\([^;]*\)", statement) or compact(statement) not in compact(narrative):
+            continue
+        last = line
+        if line < location["end"]:
+            guard = re.match(r"\s*if\s+([^;]+);\s*return\s*;", lines[line], re.I)
+            branches = (claim.get("detail") or {}).get("branches", [])
+            if guard and any(compact(guard[1]) in compact(branch["condition"]) for branch in branches):
+                last += 1
+        result.append({"evidence_id": span["id"], "start": line, "end": last, "role": "direct"})
+    return result
+
+
+def normalize_caller_evidence(author, discovery, sources):
+    """Keep contextual caller citations and add only explicitly attested executable coordinates."""
+    calls = defaultdict(list)
+    for fact in discovery["facts"]:
+        if fact["category"] in {"program invocation", "program call"}:
+            calls[fact["path"]].append(fact)
+    revised, repaired = [], []
+    for claim in author["claims"]:
+        detail = claim.get("detail") or {}
+        locations = detail.get("evidence_locations", [])
+        additions = []
+        if not any(loc["role"] == "direct" for loc in locations):
+            for location in locations:
+                key = location["evidence_id"]
+                if location["role"] != "caller" or key not in claim["evidence"]:
+                    continue
+                ref = sources.resolve(key)
+                if ref and calls[ref["path"]] and ref["start"] <= location["start"] <= location["end"] <= ref["end"]:
+                    path = ref["path"]
+                    additions.extend(caller_locations(claim, ref, location, sources.paths[path]["member"],
+                                                      sources.lines(path), calls[path]))
+        if additions:
+            claim = {**claim, "detail": {**detail, "evidence_locations": [*locations, *additions]}}
+            repaired.append(claim["id"])
+        revised.append(claim)
+    return {**author, "claims": revised}, repaired
+
+
 class SourceEvidence:
     def __init__(self, archive, discovery):
         if digest(archive) != discovery["archive_sha256"]:

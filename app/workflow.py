@@ -222,14 +222,17 @@ def execute(store, task, agent=None):
         author = get_input(store, run, "documentation")
         evidence = get_input(store, run, "evidence")
         selected = run.get("documentation_rework", {})
+        previous = None
         if sources is not None and selected.get("section") == "material-gaps" and selected.get("preservation_key"):
             from .semantic_recovery import carry_previous
-            restored, recovery = carry_previous(author["claims"], read_json(store, selected["preservation_key"]), sources)
+            previous = read_json(store, selected["preservation_key"])
+            restored, recovery = carry_previous(author["claims"], previous, sources)
             if restored:
                 author = {**author, "claims": [*author["claims"], *restored]}
                 evidence = local_review(discovery, author, sources)
             provenance["historical_citation_recovery"] = recovery
-        result = assemble(project, discovery, author, evidence, sources, snapshot, provenance=provenance, analysis=analysis)
+        result = assemble(project, discovery, author, evidence, sources, snapshot, provenance=provenance, analysis=analysis,
+                          previous=previous)
         result["quality"]["evidence_validation"] = run["artifacts"]["evidence"]["runtime"]
         result["quality"]["validation_profile"] = run.get("validation_profile", "existing")
         if run_agent_runtime(run) == "direct":

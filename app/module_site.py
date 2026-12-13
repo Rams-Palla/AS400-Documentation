@@ -62,6 +62,11 @@ def paragraph(text):
     return f"<p>{esc(text)}</p>"
 
 
+def complete_journey(journey):
+    return all(journey.get(key) for key in ("entry", "rule", "processing_block", "program", "source")) and all(
+        journey.get(key) for key, required in journey["requirements"].items() if required)
+
+
 class BusinessSite:
     def __init__(self, document, members, sources, graphs, render_graphs):
         self.doc = document
@@ -164,6 +169,10 @@ class BusinessSite:
                     item = self.cite(ref["path"], point)
                     links.append(f'{esc(role.capitalize())} · ' + (item.html() if isinstance(item, Link) else esc(item)))
             content = [paragraph(row["text"])]
+            if qualification := row.get("evidence_qualification"):
+                content.insert(0, "<p><strong>Evidence review</strong> " + esc(qualification) + "</p>")
+            elif row.get("certainty") in {"inferred", "unresolved"}:
+                content.insert(0, f'<p><strong>{esc(row["certainty"].capitalize())}</strong></p>')
             if detail.get("purpose") and detail["purpose"] != row["text"]:
                 content.append(paragraph(detail["purpose"]))
             if detail.get("trigger"):
@@ -329,10 +338,24 @@ class BusinessSite:
               self.cite(row["program"], row["line"])] for row in print_writes))
         if print_writes:
             data["reporting"] += paragraph("The export identifies these output record writes. Confirm job schedules and spool settings on IBM i.")
-            data["reporting"] += rows(["Implementing program", "Input access", "Input object", "Direct source"],
-                ([self.member(row["program"]), row["statement"], self.member(row["target_path"] or row["target"]),
-                  self.cite(row["program"], row["line"])] for row in accesses if row["program"] in report_programs
-                 and row["operation"] in {"position", "read"}))
+            steps = {}
+            for path in sorted(report_programs):
+                outputs = {row["target_path"] for row in print_writes if row["program"] == path}
+                report_fields = {column["name"].casefold() for layout in layouts if layout["path"] in outputs
+                                 for column in layout["fields"]}
+                for access in self.access[path]:
+                    if access["operation"] in {"position", "read", "print"}:
+                        statement = self.sources.get(path, {}).get(access["line"], access["statement"])
+                        steps[path, access["line"]] = (statement.strip(), self.member(access["target_path"] or access["target"]))
+                for line, statement in self.sources.get(path, {}).items():
+                    if re.match(r"^\s*(?:DOW|DOU|ENDDO|FOR|ENDFOR|RETURN)\b", statement, re.I):
+                        steps.setdefault((path, line), (statement.strip(), None))
+                    assignments = re.findall(r"(?:^|;)\s*(\w+)\s*=(?!=)", statement)
+                    if any(field.casefold() in report_fields for field in assignments):
+                        steps.setdefault((path, line), (statement.strip(), None))
+            data["reporting"] += rows(["Implementing program", "Source statement in member order", "Object", "Direct source"],
+                ([self.member(path), statement, target, self.cite(path, line)]
+                 for (path, line), (statement, target) in sorted(steps.items())))
             data["reporting"] += self.record_listing([layout for layout in layouts if layout["path"] in printers])
         data["calculations"] = rows(["Calculation", "Formula", "Precision or rounding", "Direct source"],
             ([row.get("heading") or row["text"], row["detail"]["formula"],
@@ -341,7 +364,7 @@ class BusinessSite:
              for row in by_topic["calculations"] for ref in self.traces[row["id"]]
              for loc in ref.get("locations", []) if loc["role"] == "direct"))
         comparison_sites = {}
-        for row in by_topic["validation"] + by_topic["functionalities"]:
+        for row in by_topic["validation"] + by_topic["functionalities"] + by_topic["calculations"]:
             for ref in self.traces[row["id"]]:
                 for loc in ref.get("locations", []):
                     if loc["role"] != "direct" or ref["path"] not in programs:
@@ -461,17 +484,23 @@ class BusinessSite:
             ownership = {}
             for row in findings:
                 detail = row.get("detail") or {}
-                if row["section"] == "programs" and detail.get("steps"):
+                if (row["section"] == "programs" and detail.get("steps") or
+                        row["section"] == "rules" and any(detail.get(key) for key in ("branches", "formula", "transitions"))):
                     for ref in self.traces[row["id"]]:
                         for loc in ref.get("locations", []):
-                            if loc["role"] == "direct" and self.members[ref["path"]]["kind"] in PROGRAMS:
+                            if (loc["role"] == "direct" and ref["verification"] == "verified snapshot"
+                                    and self.members[ref["path"]]["kind"] in PROGRAMS):
                                 ownership[ref["path"], loc["start"], loc["end"]] = {
-                                    "basis": "direct functional walkthrough", "finding": row["id"]}
+                                    "basis": "direct rule implementation" if row["section"] == "rules"
+                                    else "direct functional walkthrough", "finding": row["id"],
+                                    "role": "implementation candidate"}
                 for relationship in self.associated_owners[row["id"]]:
                     for ref in relationship["source"]:
+                        if "program" not in ref.get("supports", ["program"]):
+                            continue
                         ownership.setdefault((ref["path"], ref["start"], ref["end"]), {
                             "basis": "evidence-backed rule and implementation association",
-                            "finding": relationship["program"], "rule": row["id"]})
+                            "finding": relationship["program"], "rule": row["id"], "role": "implementation candidate"})
             for coordinate in list(ownership):
                 path, first, last = coordinate
                 operational = self.doc["developer_maintenance"]["programs"].get(path, {}).get("operational_sites", [])
@@ -480,8 +509,18 @@ class BusinessSite:
                     del ownership[coordinate]
             implementing = {path for path, _, _ in ownership}
             supporting = {ref["path"] for row in findings for ref in self.traces[row["id"]]} - implementing
+            linked_data = {access["target_path"] for path, first, last in ownership for access in self.access[path]
+                           if access["target_path"] and first <= access["line"] <= last}
+            workflows = [row["id"] for row in findings if (row.get("detail") or {}).get("site_topic") == "workflow"
+                         and (row.get("detail") or {}).get("steps")]
             record = {"id": key, "title": label, "location": location,
                 "findings": [row["id"] for row in findings], "implementing_source_members": sorted(implementing),
+                "purpose": list(dict.fromkeys(detail["purpose"] for row in findings
+                                if (detail := row.get("detail") or {}).get("purpose"))),
+                "triggers": list(dict.fromkeys(detail["trigger"] for row in findings
+                                 if (detail := row.get("detail") or {}).get("trigger"))),
+                "rules": [row["id"] for row in findings if row["section"] == "rules"],
+                "workflows": workflows, "data": sorted(linked_data),
                 "additional_cited_members": sorted(supporting), "ownership_status": "source-supported candidate"
                 if implementing else "undetermined",
                 "ownership_evidence": [{"path": path, "start": first, "end": last, **basis}
@@ -507,7 +546,8 @@ class BusinessSite:
             pair = row["rule"], row["program"]
             if row["rule"] not in ids and row["program"] not in ids or unassigned and pair in self.journey_pairs:
                 continue
-            ref = row["source"][0]
+            ref = next((item for item in row["source"] if "rule" in item.get("supports", ("rule",))), row["source"][0])
+            implementation = next((item for item in row["source"] if "program" in item.get("supports", ("program",))), ref)
             source = self.cite(ref["path"], ref["start"])
             rule, program = self.finding_link(row["rule"]), self.finding_link(row["program"])
             operation = self.operation_links.get((node.key, row["rule"]))
@@ -530,17 +570,19 @@ class BusinessSite:
             related_data = sorted({binding["target_path"] for binding in self.access[ref["path"]]
                                    if binding.get("target_path") and ref["start"] <= binding["line"] <= ref["end"]})
             # An isolated formula may be maintained at its implementing block without an invented workflow.
-            workflow_required = not bool(decision.get("formula") and not decision.get("transitions"))
-            data_required = bool(decision.get("affected_data"))
+            workflow_required = bool(decision.get("site_topic") == "workflow" or len(decision.get("transitions", [])) > 1)
+            data_required = bool(related_data)
             entries.append([operation or "Unresolved", workflow or ("Unresolved" if workflow_required else "Not applicable"), rule, program,
-                            self.member(ref["path"]), source])
+                            self.member(implementation["path"]), source])
             rule_data.extend([rule, self.member(path), source] for path in related_data)
             if all(isinstance(item, Link) for item in (rule, program, source)):
                 self.journey_pairs.add(pair)
-                self.journeys.append({"module": node.url, "operation": operation.href if operation else None,
+                self.journeys.append({"module": node.url if not unassigned else None,
+                                      "entry": operation.href if operation else program.href,
+                                      "operation": operation.href if operation else None,
                                       "workflow": workflow.href if workflow else None,
                                       "rule": rule.href, "processing_block": program.href,
-                                      "program": f'{file_key(ref["path"])}.html', "source": source.href,
+                                      "program": f'{file_key(implementation["path"])}.html', "source": source.href,
                                       "data": [f"{file_key(path)}.html" for path in related_data if path in self.members],
                                       "rule_id": row["rule"], "program_finding": row["program"],
                                       "requirements": {"module": not unassigned, "workflow": workflow_required, "data": data_required},
@@ -548,9 +590,111 @@ class BusinessSite:
                                       "workflow_basis": "authored workflow" if len(workflows) == 1 else
                                       "ordered steps in linked walkthrough" if embedded_workflow else None,
                                       "qualification": "linked source evidence; semantic path requires independent verification"})
+        if unassigned:
+            entries.extend(self.technical_journeys())
+            entries.extend(self.outcome_journeys())
         node.add(node.key + "_rule_program", "Rule-to-Program Traceability",
                  rows(["Operation", "Workflow", "Business rule", "Processing block", "File reference", "Direct source"],
                       entries) + rows(["Business rule", "Directly related data", "Source"], rule_data), level=2)
+
+    def technical_journeys(self):
+        """Expose directly linked rule sites without relying on module taxonomy or a separate walkthrough."""
+        linked = {row["rule_id"] for row in self.journeys if complete_journey(row)}
+        ledger = {row["path"]: row["functional_blocks"] for row in self.doc.get("source_coverage_ledger", [])}
+        results = defaultdict(list)
+        for site in self.doc["developer_maintenance"]["troubleshooting"]:
+            for claim_id in site["rules"]:
+                results[claim_id, site["path"]].append(site["result_line"])
+        for ident in sorted(self.claims.keys() - linked):
+            claim = self.claims[ident]
+            detail = claim.get("detail") or {}
+            if (claim["section"] != "rules" or claim.get("certainty") not in {"observed", "inferred"}
+                    or claim.get("semantic_review") == "qualified"):
+                continue
+            declarations = {ref["path"] for ref in self.traces[ident] if ref["verification"] == "verified snapshot"
+                            and any(loc["role"] == "declaration" for loc in ref.get("locations", []))}
+            if claim["certainty"] == "inferred" and not declarations:
+                continue
+            rule = self.finding_link(ident)
+            if not isinstance(rule, Link):
+                continue
+            for ref in self.traces[ident]:
+                path = ref["path"]
+                if ref["verification"] != "verified snapshot" or path not in ledger:
+                    continue
+                for loc in ref.get("locations", []):
+                    if loc["role"] != "direct":
+                        continue
+                    candidates = [(max(first, loc["start"]), item) for item in ledger[path]
+                                  if item["materiality"] in {"critical", "significant"} and ident in item["claims"]
+                                  for first, last in item["source_ranges"] if first <= loc["end"] and loc["start"] <= last]
+                    producing = [number for number in results[ident, path] if loc["start"] <= number <= loc["end"]]
+                    if not candidates and not producing:
+                        continue
+                    line, block = min(candidates, key=lambda candidate: candidate[0]) if candidates else (min(producing), None)
+                    source = self.cite(path, line)
+                    if not isinstance(source, Link):
+                        continue
+                    program = self.member(path)
+                    operation = next((link for (_, claim_id), link in self.operation_links.items()
+                                      if claim_id == ident and path in
+                                      self.operation_records[link.href]["implementing_source_members"]), None)
+                    data = sorted({binding["target_path"] for binding in self.access[path]
+                                   if binding.get("target_path") in self.members
+                                   and line <= binding["line"] <= loc["end"]})
+                    if claim["certainty"] == "inferred" and not declarations.intersection(data):
+                        continue
+                    workflow_required = bool(detail.get("site_topic") == "workflow" or len(detail.get("transitions", [])) > 1)
+                    workflow = rule if workflow_required and len(detail.get("steps", [])) >= 2 else None
+                    entry = operation or program
+                    self.journeys.append({
+                        "entry": entry.href, "module": operation.href.split("#")[0] if operation else None,
+                        "operation": operation.href if operation else None, "workflow": workflow.href if workflow else None,
+                        "rule": rule.href, "rule_id": ident, "program_finding": None, "processing_block": source.href,
+                        "functional_block_id": block["id"] if block else None,
+                        "program": program.href, "source": source.href, "data": [self.member(item).href for item in data],
+                        "requirements": {"workflow": workflow_required, "data": bool(data)},
+                        "entry_type": "business operation" if operation else "implementing program",
+                        "qualification": "source-linked decision; independent verification required" if claim["certainty"] == "observed"
+                                         else "inferred interpretation supported by an executable site and its linked declaration",
+                    })
+                    yield [entry, workflow or ("Unresolved" if workflow_required else "Not applicable"),
+                           rule, source, program, source]
+                    break
+                else:
+                    continue
+                break
+
+    def outcome_journeys(self):
+        """Attach each precisely cited outcome to its rule and implementing program."""
+        complete = {(row["rule_id"], row["program"]): row for row in self.journeys if complete_journey(row)}
+        destinations = {(row["rule_id"], row["source"]) for row in self.journeys if complete_journey(row)}
+        blocks = {row["path"]: row["functional_blocks"] for row in self.doc.get("source_coverage_ledger", [])}
+        for site in self.doc["developer_maintenance"]["troubleshooting"]:
+            path, line = site["path"], site["result_line"]
+            program = self.member(path)
+            source = self.cite(path, line)
+            if not isinstance(program, Link) or not isinstance(source, Link):
+                continue
+            for ident in site["rules"]:
+                anchor = (ident, source.href)
+                template = complete.get((ident, program.href))
+                if not template or anchor in destinations or not any(
+                    loc["role"] == "direct" and loc["start"] <= line <= loc["end"] and loc["end"] - loc["start"] < 4
+                    for ref in self.traces[ident] if ref["path"] == path and ref["verification"] == "verified snapshot"
+                    for loc in ref.get("locations", [])
+                ):
+                    continue
+                entry = Link(f'maintenance_guidance.html#{site["id"]}', site["code"])
+                block = next((item["id"] for item in blocks.get(path, ()) if ident in item["claims"]
+                              and any(first <= line <= last for first, last in item["source_ranges"])), None)
+                self.journeys.append({**template, "entry": entry.href, "entry_type": "observed outcome",
+                                      "source": source.href, "processing_block": source.href,
+                                      "program_finding": None, "functional_block_id": block,
+                                      "result": site["code"], "condition": site["condition"]})
+                destinations.add(anchor)
+                workflow = Link(template["workflow"], "Workflow") if template["workflow"] else "Not applicable"
+                yield [entry, workflow, self.finding_link(ident), source, program, source]
 
     def finding_link(self, ident):
         claim = self.claims[ident]
@@ -633,7 +777,7 @@ class BusinessSite:
                      for path in sorted(paths) for row in self.members[path]["contracts"]))
 
     def build(self):
-        home = self.page("index", "Application Overview")
+        home = self.page("index", "1. Application Overview")
         name = next((claim.get("feature") for claim in self.by_section["overview"]
                      if (claim.get("detail") or {}).get("site_topic") == "primary_workflow" and claim.get("feature")), None)
         primary = self.page("primary_module", f"2. Primary Application Module · {name}" if name else "2. Primary Application Module", home)
@@ -746,8 +890,11 @@ class BusinessSite:
         diagnostics.add("operational_notes", "Operational Notes", rows(["Instruction", "Source"],
                         ([row["instruction"], self.cite(row["path"], row["line"])] for row in model["operations_notes"])))
         scenarios = model["troubleshooting"]
-        diagnostics.add("outcomes", "Observed Outcomes and Diagnostic Checks", table(["Result", "Condition", "Diagnostics", "Evidence"],
-                        ([row["code"], row["condition"], " · ".join(row["guidance"]["diagnostics"]),
+        diagnostics.add("outcomes", "Observed Outcomes and Diagnostic Checks", table(
+                        ["Result", "Condition", "Branch diagnostics and recovery", "Related guidance to verify", "Evidence"],
+                        ([row["code"], row["condition"], " · ".join(row["guidance"]["diagnostics"] + row["guidance"]["recovery"]),
+                          " · ".join(row.get("contextual_guidance", {}).get("diagnostics", []) +
+                                     row.get("contextual_guidance", {}).get("recovery", [])),
                           self.cite(row["path"], row["result_line"])] for row in scenarios), [row["id"] for row in scenarios]) if scenarios else "")
         diagnostics.add("reconciliation", "Reconciliation", list_items(self.cite(row["path"], row["line"])
                         for row in model["reconciliation_queries"]))
@@ -756,20 +903,37 @@ class BusinessSite:
         signatures = rows(["Caller", "Callee", "Arguments supplied", "Parameters declared", "Status", "Evidence"],
                           ([self.member(row["caller"]), self.member(row["callee"]), row["supplied"], row["declared"],
                             row["status"], self.cite(row["caller"], row["line"])] for row in self.doc["maintenance"]["interface_findings"]))
+        transaction_sites = [(path, site) for path, member in sorted(model["programs"].items())
+                             for site in member["transaction_sites"]]
+        maintenance = (
+            paragraph("Before changing a callable interface, compare the call arguments with the receiver declaration "
+                      "and inspect each caller. Trace result codes to the producing condition before changing recovery behavior.")
+            + signatures + rows(["Member", "Transaction statement", "Source"],
+                                  ([self.member(path), site["operation"], self.cite(path, site["line"])]
+                                   for path, site in transaction_sites))
+            + paragraph("Use the transaction statements to identify where a job can commit or roll back work. "
+                        "Verify the active commitment context and retry behavior on IBM i before replaying a failed job.")
+            + list_items([Link(diagnostics.url, diagnostics.title)])
+        )
+        if "source_coverage_ledger" in self.doc:
+            maintenance += list_items([Link("source-coverage-ledger.json", "Program coverage ledger")])
         data = {"global": overview + self.picture("logical-data", "Logical data relationships"),
-                "programs": self.object_list(paths) + signatures, "routines": self.contracts(self.members), "mapping": mapping,
+                "programs": self.object_list(paths) + signatures, "routines": self.contracts(self.members),
+                "mapping": signatures + mapping,
                 "summary": findings + self.record_listing(self.doc["record_layouts"]) + rows(
                     ["Business rule", "Program behavior", "Direct source"],
                     ([self.finding_link(row["rule"]), self.finding_link(row["program"]),
                       self.cite(row["source"][0]["path"], row["source"][0]["start"])] for row in self.doc["feature_associations"])),
-                "maintenance": list_items([Link(diagnostics.url, diagnostics.title), Link("source-coverage-ledger.json", "Program coverage ledger")])
-                if "source_coverage_ledger" in self.doc else list_items([Link(diagnostics.url, diagnostics.title)]),
+                "maintenance": maintenance,
                 "integration": self.findings(self.by_section["interfaces"], node) + self.picture("integration", "Integration relationships"),
                 "naming": rows(["Source member", "Intended object", "Intended library", "Declaration"],
                                ([row["member"], row["object"], row["library"], self.cite(row["path"], row["line"])]
                                 for row in model["runtime_settings"])),
                 "security": security or paragraph(UNAVAILABLE),
-                "conclusion": paragraph("Use the linked source before making changes. Native behavior and semantic accuracy require independent verification.")
+                "conclusion": paragraph(f"This export contains {len(paths)} executable members and "
+                                        f"{len(self.doc['record_layouts'])} declared layouts. Start with the business operation "
+                                        "or implementing program, then use the linked rules, call sites, and data definitions "
+                                        "to check change impact. Native behavior and semantic accuracy require independent verification.")
                                + list_items([Link("site-model.json", "Documentation structure and coverage"),
                                              Link("documentation.json", "Structured evidence and quality report"),
                                              Link("dependency-reconciliation.json", "Dependency reconciliation audit"),
@@ -812,6 +976,13 @@ class BusinessSite:
         node.add("package_list", "Package List", paragraph("Libraries reflect export metadata. Source areas group unassigned members in the reference.")
                  + rows(["Library or source area", "Export members"], listing))
         self.assess(node, "package_list", "Library and Package List", "package_list", [], bool(listing))
+        node.add("package_member_index", "Package Members Index",
+                 rows(["Member", "Library or source area", "Kind"], (
+                     [self.member(member["path"]), label, member["kind"]]
+                     for label, member in sorted(((label, member) for label, items in groups.items() for member in items),
+                                                 key=lambda record: (record[1]["member"].casefold(), record[1]["path"])))))
+        self.source_contract(node, "package_member_index", "package_member_index", available=bool(listing),
+                             reason="Alphabetical index of all discovered package members.")
 
     def structures(self, node):
         layouts = sorted(self.doc["record_layouts"], key=lambda row: (row["name"].casefold(), row["path"]))
@@ -999,11 +1170,33 @@ def render_doxygen(site, root, doxygen, dot, assets):
             command = "section" if level == 1 else "subsection"
             safe_body = body.replace("*/", "*&#47;").replace("@", "&#64;").replace("\\", "&#92;")
             lines.extend([f'@{command} {key} {doxygen_title(title)}', "@htmlonly", safe_body, "@endhtmlonly", ""])
-        lines.extend(f"- @subpage {child.key}" for child in page.children)
+        relation = "ref" if page.key == "index" else "subpage"
+        lines.extend(f"- @{relation} {child.key}" for child in page.children)
         lines.append("*/")
         (staging / f"{page.key}.dox").write_text("\n".join(lines), encoding="utf-8")
     style = b".ibmi-code{overflow:auto;white-space:pre;font-family:monospace} .ibmi-code .lineno{display:inline-block;min-width:4em;text-align:right} article{margin-bottom:1.5em} .source-citations{font-size:.9em} .ibmi-diagram{width:100%;min-height:18rem;border:0}"
     (root / "ibmi.css").write_bytes(style)
+    layout = ElementTree.Element("doxygenlayout", version="1.0")
+    navigation = ElementTree.SubElement(layout, "navindex")
+    ElementTree.SubElement(navigation, "tab", type="mainpage", visible="yes", title=pages["index"].title)
+
+    def add_branch(parent, page):
+        tab = ElementTree.SubElement(parent, "tab", type="usergroup" if page.children or page.sections else "user",
+                                     visible="yes", url=page.url, title=page.title)
+        section = tab
+        for key, title, _, level in page.sections:
+            if level == 1:
+                section = ElementTree.SubElement(tab, "tab", type="usergroup", visible="yes",
+                                                 url=f"{page.url}#{key}", title=title)
+            else:
+                ElementTree.SubElement(section, "tab", type="user", visible="yes", url=f"{page.url}#{key}", title=title)
+        for child in page.children:
+            add_branch(tab, child)
+
+    for page in pages["index"].children:
+        add_branch(navigation, page)
+    assets["DoxygenLayout.xml"] = ElementTree.tostring(layout, encoding="utf-8", xml_declaration=True)
+    (root / "DoxygenLayout.xml").write_bytes(assets["DoxygenLayout.xml"])
     project_title = " ".join(site.application_name.split()).translate(str.maketrans({'"': "'", "\\": "/", "<": "", ">": ""}))
     config = f'''PROJECT_NAME = "{project_title}"
 INPUT = doxygen-input
@@ -1015,6 +1208,7 @@ GENERATE_TREEVIEW = YES
 FULL_SIDEBAR = YES
 HTML_COLORSTYLE = LIGHT
 HTML_EXTRA_STYLESHEET = ibmi.css
+LAYOUT_FILE = DoxygenLayout.xml
 SEARCHENGINE = YES
 SERVER_BASED_SEARCH = NO
 QUIET = YES
@@ -1040,10 +1234,7 @@ WARN_IF_UNDOCUMENTED = NO
         "independent_semantic_validation": "not validated",
     })
     assets["maintenance-journeys.json"] = encode({
-        "entries": [{**journey, "structural_path_present": all(journey.get(key) for key in
-                    ("operation", "rule", "processing_block", "program", "source")) and
-                    all(journey.get(key) for key, required in journey["requirements"].items() if required)}
-                    for journey in site.journeys],
+        "entries": [{**journey, "structural_path_present": complete_journey(journey)} for journey in site.journeys],
         "end_to_end": "not validated",
     })
     assets["operation-ownership.json"] = encode({
@@ -1103,7 +1294,11 @@ def validate_navigation(assets, site_model):
                 branches.add(children)
                 visit(array(f"{children}.js", children))
 
-    visit(array("navtreedata.js", "NAVTREE"))
+    tree = array("navtreedata.js", "NAVTREE")
+    root_order = [target for _, target, _ in tree[0][2]]
+    if root_order != [site_model["entry"], *site_model["pages"][0]["children"]]:
+        raise ValueError("The rendered navigation does not expose all primary categories at the project root.")
+    visit(tree)
     expected = {page["path"] for page in site_model["pages"]}
     if expected - targets or not any(name.startswith("search/all_") for name in assets):
         raise ValueError("A business reference page or the native search index is missing from navigation.")
@@ -1113,7 +1308,7 @@ def validate_navigation(assets, site_model):
                           if row["location"]}
     journeys = json.loads(assets["maintenance-journeys.json"])["entries"]
     journey_locations = {row[key] for row in journeys for key in
-                         ("module", "operation", "workflow", "rule", "processing_block", "program", "source") if row.get(key)}
+                         ("entry", "module", "operation", "workflow", "rule", "processing_block", "program", "source") if row.get(key)}
     journey_locations.update(target for row in journeys for target in row.get("data", []))
     for target in sections | targets | contract_locations | journey_locations:
         path, _, fragment = target.partition("#")
@@ -1121,6 +1316,6 @@ def validate_navigation(assets, site_model):
             raise ValueError(f"Doxygen navigation has an invalid destination: {target}")
     assets["reference-conformance.json"] = encode({"schema": CONTRACT["schema"], "verified_pages": len(expected),
         "verified_section_anchors": len(sections), "navigation_destinations": len(targets), "lazy_branches": len(branches),
-        "search_index": True, "root_order": site_model["pages"][0]["children"],
+        "search_index": True, "root_order": root_order,
         "source_references": len(site_model["files"]),
         "browsable_source_members": sum(bool(row["source"]) for row in site_model["files"])})

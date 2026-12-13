@@ -87,6 +87,7 @@ class ManualDetail(Contract):
     formula: str | None = None
     precision_rounding: str | None = None
     transaction_boundary: str | None = None
+    replaces_claim: str | None = None
 
 
 class SourceClaim(Claim):
@@ -277,7 +278,7 @@ def batches(items, limit):
         yield group
 
 
-async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_rate=None):
+async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_rate=None, allow_partial=False):
     settings = direct_settings()
     assets = blueprint(agent_id)
     lifecycle = assets[3]
@@ -336,8 +337,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                         raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
                     midpoint = len(primary) // 2
                     for suffix, spans in (("b", primary[midpoint:]), ("a", primary[:midpoint])):
-                        hints = [hint for hint in context.static_hints
-                                 if spans[0]["start"] <= hint["start"] <= spans[-1]["end"]]
+                        hints = [hint for hint in context.static_hints if "start" not in hint
+                                 or spans[0]["start"] <= hint["start"] <= spans[-1]["end"]]
                         child = context.model_copy(update={"evidence": [*spans, *additional], "static_hints": hints})
                         pending.appendleft((f"{batch_number}{suffix}", child))
                     totals["split_batches"] = totals.get("split_batches", 0) + 1
@@ -352,6 +353,12 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                         pending.appendleft((f"{batch_number}{suffix}", child))
                     totals["split_batches"] = totals.get("split_batches", 0) + 1
                     record("agent.split_batches", 1, {"agent": agent_id}, kind="counter")
+                    continue
+                if allow_partial and isinstance(exc, (StructuredOutputError, ModelInvocationTimeout)):
+                    totals["unresolved_batches"] = totals.get("unresolved_batches", 0) + 1
+                    outputs.append({"claims": [], "gaps": [
+                        f"{agent_id} could not finish a scoped refinement for {context.scope} ({type(exc).__name__})."],
+                        **({"dependencies": []} if agent_id in {"A1", "A2"} else {})})
                     continue
                 raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
             remaining = request_started + 60 * (result.input_tokens + result.output_tokens) / rate
@@ -708,16 +715,17 @@ def add_metrics(totals, extra):
             totals[key] = (totals.get(key) or 0) + value
 
 
-async def author_batches(groups, cache, sources):
+async def author_batches(groups, cache, sources, *, allow_partial=False):
     workers = int(os.getenv("IBMI_AUTHOR_CONCURRENCY", "2"))
     if workers not in {1, 2}:
         raise ValueError("IBMI_AUTHOR_CONCURRENCY must be 1 or 2.")
     if workers == 1:
-        return await remote_analysis("A3", groups, cache, sources)
+        return await remote_analysis("A3", groups, cache, sources, allow_partial=allow_partial)
     contexts = iter(groups)
     rate = int(os.getenv("FOUNDRY_TPM_PER_LANE", "18000")) // workers
     async with asyncio.TaskGroup() as group:
-        tasks = [group.create_task(remote_analysis("A3", contexts, cache, sources, lane_rate=rate)) for _ in range(workers)]
+        tasks = [group.create_task(remote_analysis("A3", contexts, cache, sources, lane_rate=rate, allow_partial=allow_partial))
+                 for _ in range(workers)]
     first, second = (task.result() for task in tasks)
     combined = dict(first[1])
     add_metrics(combined, second[1])
@@ -800,11 +808,19 @@ def contract_completion_contexts(discovery, sources, module_contexts, claims):
         "batch": ("workflow", "operations"),
         "branch rule": ("validation",),
         "interface": ("exchange",),
+        "IBM i operational command": ("operations",),
     }
     facts = defaultdict(set)
     authored = defaultdict(list)
     for fact in discovery["facts"]:
         facts[fact["path"]].update(signals.get(fact["category"], ()))
+        statement = fact.get("statement", "")
+        if fact["category"] == "record I/O" and re.match(r"\s*WRITE\b", statement, re.I):
+            # A WRITE establishes an output operation. The author must check the declaration
+            # and establish whether the destination is a printer before describing reporting.
+            facts[fact["path"]].add("reporting")
+        if fact["category"] in {"logic", "branch rule"} and re.search(r"\w\s*[+*/-]\s*\w", statement):
+            facts[fact["path"]].add("calculations")
     for row in claims:
         detail = row.get("detail") or {}
         if row.get("feature") and detail.get("site_topic"):
@@ -863,7 +879,7 @@ def incomplete_walkthroughs(discovery, sources, findings, feedback, budget, *, l
                       "Consolidate related statements into usable maintenance guidance and cite the precise supporting ranges.")
 
 
-async def targeted_reanalysis(contexts, cache, sources):
+async def targeted_reanalysis(contexts, cache, sources, *, allow_partial=False):
     """Route executable behavior and data/interface gaps to their existing owners."""
     limit = max(0, min(12, int(os.getenv("IBMI_TARGETED_REANALYSIS_LIMIT", "4"))))
     data = {"data effects", "interfaces", "transactions"}
@@ -883,7 +899,8 @@ async def targeted_reanalysis(contexts, cache, sources):
     results = {}
     async with asyncio.TaskGroup() as tasks:
         for role, pairs in requests.items():
-            results[role] = tasks.create_task(remote_analysis(role, (query for _, query in pairs), cache, sources))
+            results[role] = tasks.create_task(remote_analysis(role, (query for _, query in pairs), cache, sources,
+                                                            allow_partial=allow_partial))
     # Each returned finding is joined by source identity rather than task completion order.
     findings_by_path = defaultdict(list)
     metrics_by_role = {}
@@ -965,23 +982,27 @@ def application_synthesis_contexts(section, claims, sources, feedback, budget):
 def evidence_gap_contexts(sources, findings, feedback, budget, *, limit):
     """Retrieve affected members only and prioritize material unsupported assertions."""
     from .semantic_recovery import positions
+    from .source_evidence import scoped_security_observation
 
     grouped = defaultdict(list)
     for row in findings:
-        if row["section"] not in {"programs", "rules"} or positions(row, sources):
+        if row["section"] not in {"programs", "rules"} or positions(row, sources) or scoped_security_observation(row):
             continue
-        for path in sorted({ref["path"] for key in row["evidence"]
-                            if (ref := sources.resolve(key)) and sources.paths[ref["path"]]["kind"] in PROGRAMS}):
-            grouped[path].append(row)
+        paths = list(dict.fromkeys(ref["path"] for key in row["evidence"] if (ref := sources.resolve(key))
+                                  and sources.paths[ref["path"]]["kind"] in PROGRAMS))
+        isolated = row["id"] if (row.get("detail") or {}).get("kind") == "business policy" else ""
+        for path in paths if isolated else paths[:1]:
+            grouped[path, isolated].append(row)
     ranked = sorted(grouped.items(), key=lambda item: (
         -sum((row.get("detail") or {}).get("kind") == "business policy" for row in item[1]),
         -len(item[1]), item[0]))
-    for path, claims in ranked[:limit]:
+    for (path, isolated), claims in ranked[:limit]:
         # Preserve the assertions verbatim so a successful evidence-only repair keeps their IDs.
         hints, selected, available = [], [], budget // 3
         for row in claims:
-            hint = {"responsibility": "direct evidence", "section": row["section"], "text": row["text"],
-                    "module_candidate": row.get("feature"), "operation": (row.get("detail") or {}).get("subfunction")}
+            hint = {"responsibility": "direct evidence", "claim_id": row["id"], "section": row["section"],
+                    "text": row["text"], "module_candidate": row.get("feature"),
+                    "operation": (row.get("detail") or {}).get("subfunction")}
             size = len(encode(hint))
             if size <= available:
                 hints.append(hint)
@@ -997,11 +1018,25 @@ def evidence_gap_contexts(sources, findings, feedback, budget, *, limit):
                 refs.append(span)
                 available -= size
         if refs:
+            focus = (
+                "This is a single critical assertion. Document only the supplied implementing member's contribution "
+                "to the assertion. Write a separately cited replacement for each distinct operation in this member. For each replacement, "
+                "copy the supplied claim_id into detail.replaces_claim. Use only the single member's executable "
+                "branch locations, record each producing condition with its exact operator and code, and include "
+                "the earlier guards and successful continuation when the member establishes them. Do not repeat "
+                "a composite result-code list. " if isolated else ""
+            )
             yield AgentContext(evidence=sorted(refs, key=lambda ref: ref["start"]), claims=[],
-                feedback=feedback, sections=["programs", "rules", "batch", "interfaces", "database"],
-                static_hints=hints, scope=f"Source evidence and maintenance contract refinement for {path}. "
+                feedback=feedback, sections=["programs", "rules", "batch", "interfaces", "database", "security"],
+                static_hints=hints, scope=f"Source evidence and maintenance contract refinement for {path}. " + focus +
                 "For each unchanged assertion you can directly prove, repeat its exact text and section and supply direct "
-                "coordinates, separating any declaration or caller evidence. If unsupported, report it as a gap. "
+                "coordinates. The caller's invocation and handling are direct evidence of caller behavior; the callee's "
+                "internal decisions need separate locations. If an assertion is materially wrong or combines unrelated "
+                "rules, return precise replacement findings. Set detail.replaces_claim to the supplied claim_id on "
+                "every replacement. For a multi-program composite, document the scoped member's "
+                "conditions, operators, result codes and evaluation order. Treat absence of explicit security checks "
+                "as a scoped security observation, with context citations covering the entire inspected member and explicit "
+                "limits on caller, object authority and runtime conclusions. If unsupported, report it as a gap. "
                 "Write a separate finding only for source-supported business operations, calculations, workflows, reporting, "
                 "interfaces, or actionable diagnostics that are materially missing. Use a consistent business-oriented "
                 "subfunction, source-backed owner, related_unit_headings, and the appropriate detail.site_topic.")
@@ -1013,21 +1048,36 @@ def refine_material_documentation(discovery, preceding, feedback, cache, sources
     if AGENT_RUNTIME != "direct" or sources is None:
         raise ValueError("Material refinement requires the direct hybrid runtime and original source evidence.")
     started = time.monotonic()
+    from .source_evidence import normalize_caller_evidence
+
+    preceding, deterministic_repairs = normalize_caller_evidence(preceding, discovery, sources)
     existing = preceding["claims"]
+    previous_refinement = preceding.get("metrics", {}).get("material_refinement", {})
     restored, recovery = carry_previous(existing, prior_document, sources)
     retained = [*existing, *restored]
     limit = max(0, min(8, int(os.getenv("IBMI_MATERIAL_REPAIR_LIMIT", "4"))))
+    evidence_only = os.getenv("IBMI_EVIDENCE_ONLY", "0") == "1"
+    contract_limit = max(0, min(limit - 1, int(os.getenv("IBMI_TARGETED_CONTRACT_LIMIT", "1"))))
     budget = semantic_context_budget()
-    contexts = list(incomplete_walkthroughs(discovery, sources, retained, feedback, budget, limit=limit))
-    contexts.extend(evidence_gap_contexts(sources, retained, feedback, budget, limit=limit - len(contexts)))
+    modules = business_module_contexts(sources, retained, feedback, blueprint("A3")[0]["sections"], budget)
+    contracts = list(contract_completion_contexts(discovery, sources, list(modules), retained))[:contract_limit] if contract_limit else []
+    evidence_limit = limit - len(contracts)
+    contexts = list(evidence_gap_contexts(sources, retained, feedback, budget, limit=evidence_limit))
+    if evidence_only:
+        contexts = [context.model_copy(update={"scope": context.scope + " Return only repairs or corrections to "
+                    "supplied assertions. Echo the entire original text verbatim when supplying its missing citations. "
+                    "Locate all material parts, including nearby producing conditions. Do not author new assertions."})
+                    for context in contexts]
+    else:
+        contexts.extend(incomplete_walkthroughs(discovery, sources, retained, feedback, budget, limit=evidence_limit - len(contexts)))
     before = score(discovery, sources, existing)
     inherited = score(discovery, sources, retained)
-    if not contexts:
+    if not contexts and not contracts:
         raise ValueError("No eligible material gaps are available for this refinement pass.")
     async def refine():
         async with asyncio.timeout(max(120, min(2400, int(os.getenv("IBMI_MATERIAL_REPAIR_SECONDS", "900"))))):
-            scoped, analysts = await targeted_reanalysis(contexts, cache, sources)
-            outputs, metrics, _ = await author_batches(scoped, cache, sources)
+            scoped, analysts = await targeted_reanalysis(contexts, cache, sources, allow_partial=True)
+            outputs, metrics, _ = await author_batches([*scoped, *contracts], cache, sources, allow_partial=True)
             return outputs, metrics, analysts
     try:
         outputs, metrics, analysts = asyncio.run(refine())
@@ -1036,7 +1086,11 @@ def refine_material_documentation(discovery, preceding, feedback, cache, sources
     alternatives = [{**row, "id": f"R{revision}-material-{index:05d}"}
                     for index, row in enumerate((row for output in outputs for row in output["claims"]), 1)]
     # Existing findings stay in place. Only new assertions with original evidence enter the draft.
-    from .semantic_recovery import contradicts, positions, repair_direct_mapping
+    from .semantic_recovery import apply_scoped_replacements, contradicts, positions, repair_direct_mapping
+
+    eligible = {hint["claim_id"] for context in contexts for hint in context.static_hints if "claim_id" in hint}
+    eligible -= {edge["claim_id"] for edge in preceding.get("source_edges", [])}
+    retained, alternatives, replacements = apply_scoped_replacements(retained, alternatives, eligible, sources)
 
     def fingerprint(row):
         return row["section"], " ".join(row["text"].casefold().split())
@@ -1044,7 +1098,8 @@ def refine_material_documentation(discovery, preceding, feedback, cache, sources
     fingerprints = defaultdict(list)
     for index, row in enumerate(retained):
         fingerprints[fingerprint(row)].append(index)
-    accepted, conflicts, repaired = [], [], []
+    accepted, conflicts = [], []
+    repaired = [*previous_refinement.get("direct_evidence_repaired", []), *deterministic_repairs]
     for row in alternatives:
         key = fingerprint(row)
         matches = fingerprints.get(key)
@@ -1053,7 +1108,7 @@ def refine_material_documentation(discovery, preceding, feedback, cache, sources
             if replacement := repair_direct_mapping(retained[index], row, sources):
                 retained[index] = replacement
                 repaired.append(replacement["id"])
-        elif key not in fingerprints and positions(row, sources):
+        elif not evidence_only and key not in fingerprints and positions(row, sources):
             if contradicts(row, [*retained, *accepted], sources):
                 conflicts.append(row["id"])
                 continue
@@ -1066,8 +1121,11 @@ def refine_material_documentation(discovery, preceding, feedback, cache, sources
                            "targeted_reanalysis": analysts, "duration_ms": round((time.monotonic() - started) * 1000),
                            "material_refinement": {"before": before, "after_preservation": inherited,
                                 "after": score(discovery, sources, [*retained, *accepted]), "accepted": len(accepted),
-                                "selected_members": len(contexts), "contradictions_rejected": conflicts,
-                                "direct_evidence_repaired": repaired,
+                                "selected_members": len(contexts), "selected_contract_contexts": len(contracts),
+                                "stopping_reason": "bounded refinement pass completed",
+                                "contradictions_rejected": conflicts,
+                                "direct_evidence_repaired": list(dict.fromkeys(repaired)),
+                                "claim_replacements": [*previous_refinement.get("claim_replacements", []), *replacements],
                                 "archived_recovery": recovery}})
     return result
 

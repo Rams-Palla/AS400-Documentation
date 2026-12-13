@@ -451,6 +451,20 @@
       ],
       "required_sections": ["batch", "database", "structures"],
       "reconciliation": true
+    },
+    {
+      "id": "M21",
+      "objective": "Print open diary entries in keyed order",
+      "source": [
+        {
+          "member": "CLMDIAR.RPGLE",
+          "start": 3,
+          "end": 14,
+          "tokens": ["write HEAD", "setll ('O') CDIARYDUE", "reade ('O') CDIARYDUE", "dow not %eof", "DCLAIM=CLAIMID", "write DETAIL"]
+        }
+      ],
+      "concepts": [["open", "'o'"], ["keyed", "setll"], ["reade", "read equal"], ["head"], ["detail"]],
+      "required_sections": ["programs", "rules", "batch"]
     }
   ]
 }

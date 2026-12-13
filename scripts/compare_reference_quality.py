@@ -10,6 +10,63 @@ from zipfile import ZipFile
 from evaluate_maintenance import evaluate
 
 
+def read_report(archive, name, fallback):
+    return json.loads(archive.read(name)) if name in archive.namelist() else fallback
+
+
+def reconcile(baseline, regenerated):
+    """Compare evidence and operation identities across two versions of the same source."""
+    with ZipFile(baseline) as old, ZipFile(regenerated) as new:
+        previous = json.loads(old.read("documentation.json"))
+        current = json.loads(new.read("documentation.json"))
+        if previous["source_sha256"] != current["source_sha256"]:
+            return {"status": "source snapshots differ"}
+        prior_gaps = read_report(old, "direct-evidence-gaps.json", {}).get("findings", [])
+        evidence = read_report(new, "direct-evidence-gaps.json", {})
+        remaining = {row["id"]: row for row in evidence.get("findings", [])}
+        repaired = set(evidence.get("direct_evidence_repaired", []))
+        replacements = {row["original"]: row for row in evidence.get("claim_replacements", [])}
+        old_claims = {row["id"]: row for section in previous["sections"] for row in section["claims"]}
+        current_claims = {row["id"]: row for section in current["sections"] for row in section["claims"]}
+        current_traces = {row["claim_id"]: row["evidence"] for row in current["traceability"]}
+        evidence_closure = []
+        for gap in prior_gaps:
+            ident = gap["id"]
+            resolution = replacements.get(ident, {})
+            claim = current_claims.get(ident, {})
+            refs = current_traces.get(ident, [])
+            has_support = any(ref.get("assertion_support") or any(
+                loc["role"] == "direct" for loc in ref.get("locations", [])) for ref in refs)
+            status = "unresolved" if ident in remaining else "repaired" if ident in repaired else (
+                "verified source relationship added" if has_support else
+                "no longer flagged; disposition requires review" if claim else "missing; disposition requires review")
+            evidence_closure.append({
+                **gap, "assertion": old_claims[ident]["text"], "historical_stable_id": old_claims[ident].get("stable_id"),
+                "semantic_id": claim.get("semantic_id"), "status": resolution.get("status", status),
+                "replacement": resolution, "current_evidence": refs,
+            })
+
+        def operations(archive):
+            report = read_report(archive, "operation-ownership.json", None)
+            modules = report["modules"] if report else read_report(archive, "site-model.json", {}).get("modules", [])
+            return {row["id"]: {**row, "module": module["name"]}
+                    for module in modules for row in module.get("operations", [])}
+
+        prior_ops, current_ops = operations(old), operations(new)
+        ownership = []
+        for ident in sorted(prior_ops.keys() | current_ops.keys()):
+            before, after = prior_ops.get(ident), current_ops.get(ident)
+            old_owners = (before or {}).get("implementing_source_members", [])
+            new_owners = (after or {}).get("implementing_source_members", [])
+            disposition = ("removed or renamed; review required" if after is None else "added" if before is None
+                           else "ownership changed" if old_owners != new_owners
+                           else "preserved" if new_owners else "unresolved")
+            ownership.append({"id": ident, "before": before, "after": after, "status": disposition})
+        return {"original_evidence_gaps": evidence_closure, "operation_ownership": ownership,
+                "historical_relationships": read_report(new, "semantic-regression.json", {}),
+                "independent_semantic_validation": "not validated"}
+
+
 def assess_bundle(bundle, source, scenarios):
     with ZipFile(bundle) as archive:
         manifest = json.loads(archive.read("bundle-manifest.json"))
@@ -63,6 +120,7 @@ def main():
     scenarios = json.loads(args.scenarios.read_text(encoding="utf-8")) if args.scenarios else None
     result = {label: assess_bundle(bundle, args.source, scenarios) for label, bundle in
               (("baseline", args.baseline), ("regenerated", args.regenerated))}
+    result["reconciliation"] = reconcile(args.baseline, args.regenerated)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
 

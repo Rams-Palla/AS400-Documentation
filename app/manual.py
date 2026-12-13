@@ -22,7 +22,7 @@ VALUE_WORDS = {"CAST", "COALESCE", "DECIMAL", "DATE", "TIME", "TIMESTAMP", "NULL
                "CURRENT", "USER", "WITH", "ZONE", "SUBSTR", "SUBSTRING", "TRIM", "CHAR", "VARCHAR",
                "INTEGER", "SMALLINT", "BIGINT", "GRAPHIC", "UPPER", "LOWER", "ROUND", "REPLACE"}
 ENV_SECRET = re.compile(r"(?i)(\bENVVAR\(\s*['\"]?(?:password|passwd|pwd|api[_-]?key|access[_-]?token|client[_-]?secret)['\"]?\s*\).*?\bVALUE\s*\(\s*)(?:'[^']*'|\"[^\"]*\"|[^)]+)")
-RPG_ACCESS = re.compile(r"^\s*(CHAIN|READ|READE|READP|READC|SETLL|WRITE|UPDATE|DELETE|EXFMT)\s*(?:\([^)]*\))?\s+([^;]+);", re.I)
+RPG_ACCESS = re.compile(r"^\s*(CHAIN|READ|READE|READP|READC|SETLL|WRITE|UPDATE|DELETE|EXFMT)(?:\([A-Z]+\))?\s+([^;]+);", re.I)
 FILE_USE = re.compile(r"^\s*DCL-F\s+([\w@$#]+)", re.I)
 SCREEN_KEY = re.compile(r"\b(CA|CF)(\d\d)\s*\(([^)]*)\)", re.I)
 SELECT = re.compile(r"\bSELECT\s+(.+?)\s+INTO\s+(.+?)\s+FROM\s+", re.I | re.S)

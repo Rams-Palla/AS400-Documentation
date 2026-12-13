@@ -26,7 +26,7 @@ from .manual import (consolidate_risks, evidence_status, inventory_status, quali
 from .store import digest, encode
 
 
-def assemble(project, discovery, author, review, sources=None, snapshot=None, *, provenance=None, analysis=None):
+def assemble(project, discovery, author, review, sources=None, snapshot=None, *, provenance=None, analysis=None, previous=None):
     provenance = provenance or {}
     original = snapshot or sources
     files = {row["path"]: dict(row) for row in discovery["inventory"]}
@@ -38,10 +38,21 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
         repairs = review.get("repaired_claims", {})
         author = {**author, "claims": [*(repairs.get(c["id"], c) for c in author["claims"]),
                                         *review.get("added_claims", [])]}
+    repaired_callers = []
+    historical_repairs = []
+    if sources is not None:
+        from .source_evidence import normalize_caller_evidence
+        author, repaired_callers = normalize_caller_evidence(author, discovery, sources)
+        if previous is not None:
+            from .semantic_recovery import repair_historical_mappings
+            repaired_claims, historical_repairs = repair_historical_mappings(author["claims"], previous, sources)
+            author = {**author, "claims": repaired_claims}
     checked_lines = {}
     reviewed_sources = defaultdict(set)
     claims = []
     rejected = []
+    observations = []
+    from .source_evidence import declaration_support, scoped_security_observation
     seen_assertions = set()
     seen_semantics = set()
     gaps = list(dict.fromkeys(map(redact_text, discovery["gaps"] + author["gaps"] + review["gaps"])))
@@ -91,8 +102,15 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
         for key in ("heading", "feature", "detail"):
             if clean.get(key):
                 clean[key] = redact_record(clean[key])
-        clean["stable_id"] = stable_id("claim", entry["section"], clean["text"], *sorted(set(entry["evidence"])))
         detail = clean.get("detail") or {}
+        if valid_refs and scoped_security_observation(clean):
+            clean["section"] = "security"
+            clean["detail"]["kind"] = "technical processing"
+            observations.append({"original": ident, "status": "reclassified scoped observation",
+                                 "replacements": [ident], "scope": "inferred security observation with contextual citations"})
+        clean["stable_id"] = stable_id("claim", entry["section"], clean["text"], *sorted(set(entry["evidence"])))
+        clean["semantic_id"] = stable_id("assertion", clean["section"], " ".join(clean["text"].casefold().split()),
+                                         encode(detail.get("branches", [])).decode())
         # Keep distinct branches with the same prose when their precise locations or outcomes differ.
         normalized = (entry["section"], " ".join(clean["text"].casefold().rstrip(".").split()),
                       tuple(sorted(set(entry["evidence"]))), encode(detail.get("evidence_locations", [])),
@@ -172,17 +190,40 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
         for item in layouts:
             add_display_positions(item)
     claim_lookup = {claim["id"]: claim for claim in claims}
+    verified_declarations = set()
     for trace in traces:
-        detail = claim_lookup[trace["claim_id"]].get("detail") or {}
+        claim = claim_lookup[trace["claim_id"]]
+        detail = claim.get("detail") or {}
+        validated_locations = []
         for ref in trace["evidence"]:
             ref["locations"] = [location for location in detail.get("evidence_locations", [])
                                 if location["evidence_id"] == ref["id"] and
                                 ref["start"] <= location["start"] <= location["end"] <= ref["end"]]
+            validated_locations.extend(ref["locations"])
             roles = {location["role"] for location in ref["locations"]}
             ref["evidence_role"] = ", ".join(sorted(roles)) if roles else (
                 "declaration" if trace["section"] in {"inventory", "structures"} else "cited range")
+            if sources is not None and "declaration" in roles and ref["path"] in sources.paths:
+                supporting = declaration_support(claim, ref, sources.paths[ref["path"]], sources.lines(ref["path"]))
+                if supporting:
+                    ref["assertion_support"] = supporting
+        if sources is not None and claim["section"] in {"programs", "rules"}:
+            unmatched = [loc for loc in detail.get("evidence_locations", []) if loc not in validated_locations]
+            declaration_proven = any(ref.get("assertion_support") for ref in trace["evidence"])
+            if declaration_proven and not any(loc["role"] == "direct" for loc in validated_locations):
+                verified_declarations.add(claim["id"])
+            if unmatched:
+                claim["evidence_qualification"] = "One or more proposed coordinates fell outside their verified source spans."
+                if any(loc["role"] == "direct" for loc in unmatched):
+                    claim["semantic_review"] = "qualified"
+            elif not any(loc["role"] == "direct" for loc in validated_locations) and not declaration_proven:
+                claim["evidence_qualification"] = "The available citations need review against this assertion."
     features = feature_index(claims)
     associations = feature_associations(features, traces, files, claims, edges)
+    association_audit = []
+    if previous is not None and sources is not None:
+        from .semantic_recovery import recover_associations
+        association_audit = recover_associations(claims, associations, previous, sources)
     if any(row["name"] == "Functionality unresolved" for row in features):
         gaps.append("Some functional descriptions could not be assigned to a verified business feature.")
     coverage = round(100 * len(documented & scoped) / len(scoped), 1) if scoped else 0
@@ -211,6 +252,15 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
                                     "documented": len(comparable & documented)}
     summary["relationship_provenance"] = dict(Counter(edge.get("provenance", "deterministic discovery") for edge in edges))
     summary["review_repairs"] = review.get("repair_metrics", {})
+    refinement = author.get("metrics", {}).get("material_refinement", {})
+    summary["evidence_closure"] = {
+        "direct_evidence_repaired": sorted(
+            ({*repaired_callers, *historical_repairs, *verified_declarations, *refinement.get("direct_evidence_repaired", [])}) &
+            {claim["id"] for claim in claims if claim["semantic_review"] != "qualified"}),
+        "claim_replacements": [*refinement.get("claim_replacements", []), *observations],
+    }
+    summary["semantic_regression"] = {"historical_associations": association_audit,
+                                      "independent_semantic_validation": "not validated"}
     summary["omission_recovery"] = review.get("omission_recovery", {})
     summary["rejected_candidate_dispositions"] = dict(Counter(
         "duplicate" if row["reason"].startswith("Duplicate assertion") else "evidence or review"
@@ -254,13 +304,13 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
                                   "retained": path in documented, "completeness": program_status.get(path),
                                   "independent_validation": "not validated"} for path in sorted(scoped)]
         strict = [c for c in claims if c["section"] in {"programs", "rules"}]
-        direct = {row["claim_id"] for row in traces if any(loc["role"] == "direct" for ref in row["evidence"]
-                  for loc in ref.get("locations", []))}
-        len_direct = sum(c["id"] in direct for c in strict)
+        direct = {row["claim_id"] for row in traces if any(ref.get("assertion_support") or any(
+            loc["role"] == "direct" for loc in ref.get("locations", [])) for ref in row["evidence"])}
+        len_direct = sum(c["id"] in direct and c["semantic_review"] != "qualified" for c in strict)
         summary["gates"]["program_rule_direct_evidence"] = {
             "status": "NOT APPLICABLE" if not strict else "PASS" if len_direct / len(strict) >= .9 else "FAIL",
             "numerator": len_direct, "denominator": len(strict), "target": .9,
-            "method": "Retained program or rule findings with validated direct source coordinates."}
+            "method": "Retained findings with direct implementation coordinates or verified declarations for signature assertions."}
         for key, rows in (("program_responsibilities", ledger), ("critical_candidate_responsibilities",
                             [row for row in ledger if row["critical_candidate"]])):
             if key == "critical_candidate_responsibilities":
@@ -663,6 +713,26 @@ def package(doc, snapshot=None):
             "method": "Local asset and anchor validation across Doxygen HTML pages.",
         }
         gates = doc["quality"]["gates"]
+        site_model = json.loads(assets["site-model.json"])
+        reference_paths = {row["path"] for row in site_model["files"] if row["reference"] in assets}
+        browsable_paths = {row["path"] for row in site_model["files"] if row["source"] in assets}
+        expected_files = {row["path"] for row in doc["inventory"]}
+        expected_browsable = set(sources)
+        contracts = [row for row in site.contracts_assessed if row["status"] != "not applicable"]
+        for name, covered, total, method in (
+            ("file_reference_coverage", len(reference_paths & expected_files), len(expected_files),
+             "Generated File References reconciled to the source inventory."),
+            ("authorized_source_browsing", len(browsable_paths & expected_browsable), len(expected_browsable),
+             "Generated source views reconciled to browsable snapshot members."),
+            ("applicable_contracts_assessed", sum(bool(row.get("status") and row.get("validation")) for row in contracts),
+             len(contracts), "Applicable and undetermined contract records have an assessment."),
+        ):
+            gates[name] = {"status": "NOT APPLICABLE" if not total else "PASS" if covered == total else "FAIL",
+                           "numerator": covered, "denominator": total, "target": 1, "method": method}
+        diagram_targets = json.loads(assets["diagram-links.json"])["verified_links"]
+        gates["diagram_navigation"] = {"status": "PASS" if diagram_targets else "NOT APPLICABLE",
+                                      "numerator": diagram_targets, "denominator": diagram_targets, "target": 1,
+                                      "method": "All rendered Graphviz navigation URLs and anchors passed validation."}
         claims = {row["id"]: row for section in doc["sections"] for row in section["claims"]}
         traces = {row["claim_id"]: row["evidence"] for row in doc["traceability"]}
         critical_blocks = defaultdict(list)
@@ -684,22 +754,27 @@ def package(doc, snapshot=None):
                 detail.get("kind") == "business policy" or any(
                     loc["start"] <= block["end"] and block["start"] <= loc["end"]
                     for path, loc in direct for block in critical_blocks[path]))
+            adequate = (bool(direct) or any(ref.get("assertion_support") for ref in refs)) and claim.get("semantic_review") != "qualified"
             if critical:
                 critical_rules.add(ident)
-                if direct:
+                if adequate:
                     supported_rules.add(ident)
-            if not direct:
-                missing_direct.append({"id": ident, "section": claim["section"],
+            if not adequate:
+                missing_direct.append({"id": ident, "semantic_id": claim.get("semantic_id"),
+                    "assertion": claim["text"], "section": claim["section"],
                     "program_candidates": sorted({ref["path"] for ref in refs
                                                   if ref["path"] in site.members and site.members[ref["path"]]["kind"] in PROGRAMS}),
                     "modules": sorted(modules[ident]), "operation_candidate": detail.get("subfunction"),
                     "materiality": "critical" if critical else "undetermined",
                     "evidence": [{key: ref[key] for key in ("id", "path", "start", "end", "verification", "locations") if key in ref}
                                  for ref in refs],
-                    "diagnosis": "Existing citations have no verified direct implementation location.",
+                    "diagnosis": claim.get("evidence_qualification") or
+                    "Existing citations have no verified direct implementation location.",
                     "source_sufficiency": "requires semantic review"})
         assets["direct-evidence-gaps.json"] = encode({"findings": missing_direct,
-            "coverage": gates.get("program_rule_direct_evidence"), "independent_semantic_validation": "not validated"})
+            **doc["quality"].get("evidence_closure", {}), "coverage": gates.get("program_rule_direct_evidence"),
+            "independent_semantic_validation": "not validated"})
+        assets["semantic-regression.json"] = encode(doc["quality"].get("semantic_regression", {}))
         complete_rules = {row["rule_id"] for row in journeys if row["structural_path_present"]}
         if doc.get("source_coverage_ledger") is not None:
             for name, passed, overall in (
@@ -713,9 +788,11 @@ def package(doc, snapshot=None):
         blocking_names = {"critical_candidate_responsibilities", "critical_material_blocks", "blocking_findings",
                           "internal_links", "documentation_coverage", "program_rule_direct_evidence",
                           "material_blocks", "program_responsibilities", "critical_rule_evidence",
-                          "critical_rule_maintenance_journeys"}
+                          "critical_rule_maintenance_journeys", "inventory_reconciliation",
+                          "file_reference_coverage", "authorized_source_browsing", "applicable_contracts_assessed",
+                          "diagram_navigation"}
         release_blockers = sorted(name for name in blocking_names if gates.get(name, {}).get("status") == "FAIL")
-        if doc.get("rules") and not complete_paths:
+        if doc.get("rules") and not complete_paths and "critical_rule_maintenance_journeys" not in release_blockers:
             release_blockers.append("No complete rule-to-source maintenance path")
         release_report = {"readiness": "Not Ready" if release_blockers else "Maintenance Draft - Structurally Complete",
                           "blocking_deficiencies": release_blockers, "complete_structural_journeys": complete_paths,

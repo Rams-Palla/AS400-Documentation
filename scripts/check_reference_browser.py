@@ -66,6 +66,14 @@ def check(browser, url, profile):
                     "search": dev.js("Boolean(document.querySelector('#MSearchField') && typeof SearchBox === 'function')"),
                     "stylesheets": dev.js("Array.from(document.styleSheets).some(s => /doxygen|ibmi/.test(s.href || ''))"),
                 }
+                roots = json.dumps([site["entry"], *site["pages"][0]["children"]])
+                result["project_root_order"] = waitfor(lambda: dev.js(f"""(() => {{
+                    const tree = document.querySelector('#nav-tree');
+                    const root = tree?.querySelector('ul > li > ul');
+                    if (!root) return false;
+                    const links = Array.from(root.children, entry => entry.querySelector('.item .label a')?.getAttribute('href'));
+                    return JSON.stringify(links) === JSON.stringify({roots});
+                }})()"""))
                 opened = dev.js("""(() => {
                    const arrow = document.querySelector('#nav-tree .arrowhead.closed');
                    if (!arrow) return false;
@@ -110,6 +118,20 @@ def check(browser, url, profile):
                            f"a.getAttribute('href') === {reference} && a.textContent.trim() === 'File reference').click()")
                     result["file_reference_opened"] = waitfor(lambda: dev.js(
                         f"document.readyState === 'complete' && location.pathname.endsWith({reference})"))
+                with urlopen(url + "maintenance-journeys.json", timeout=5) as response:
+                    journeys = json.load(response)["entries"]
+                outcome = next((row for row in journeys if row["entry_type"] == "observed outcome"), None)
+                if outcome:
+                    dev.command("Page.navigate", {"url": url + outcome["entry"]})
+                    entry_anchor = json.dumps(outcome["entry"].partition("#")[2])
+                    source_page, _, source_anchor = outcome["source"].partition("#")
+                    selector = json.dumps(f'a[href="{outcome["source"]}"]')
+                    result["outcome_source_link"] = waitfor(lambda: dev.js(
+                        f"Boolean(document.getElementById({entry_anchor})?.querySelector({selector}))"))
+                    dev.js(f"document.getElementById({entry_anchor}).querySelector({selector}).click()")
+                    result["outcome_source_anchor"] = waitfor(lambda: dev.js(
+                        f"location.pathname.endsWith({json.dumps(source_page)}) && "
+                        f"Boolean(document.getElementById({json.dumps(source_anchor)}))"))
                 try:
                     with urlopen(url + "application_hierarchy.svg", timeout=5) as response:
                         has_diagram = response.status == 200

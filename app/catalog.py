@@ -366,9 +366,18 @@ def feature_associations(features, traces, inventory, claims=(), edges=()):
                 for r in direct[rule]:
                     if (u[0], r[0]) in connected or (r[0], u[0]) in connected:
                         pairs[unit, rule].update((u, r))
-    return [{"program": program, "rule": rule,
-             "source": [{"path": path, "start": start, "end": end} for path, start, end in sorted(refs)]}
-            for (program, rule), refs in sorted(pairs.items())]
+    associations = []
+    for (program, rule), refs in sorted(pairs.items()):
+        locations = []
+        for path, start, end in sorted(refs):
+            supports = [role for role, ident in (("rule", rule), ("program", program))
+                        if any(path == member and first <= start <= end <= last for member, first, last in direct[ident])]
+            location = {"path": path, "start": start, "end": end}
+            if len(supports) == 1:
+                location["supports"] = supports
+            locations.append(location)
+        associations.append({"program": program, "rule": rule, "source": locations})
+    return associations
 
 
 def related_claims(traceability, sections):

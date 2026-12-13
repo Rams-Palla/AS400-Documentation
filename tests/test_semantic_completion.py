@@ -186,6 +186,9 @@ def test_doxygen_business_module_site_uses_application_findings_and_original_sou
                    {'issues': [], 'gaps': []}, snapshot, snapshot)
     with ZipFile(BytesIO(package(doc, snapshot))) as output:
         site = json.loads(output.read('site-model.json'))
+        assert site['pages'][0]['title'] == '1. Application Overview'
+        assert b'<div class="title">1. Application Overview' in output.read('index.html')
+        assert b'"1. Application Overview", "index.html"' in output.read('navtreedata.js')
         primary, = [page for page in site['pages'] if page['path'] == 'primary_module.html']
         assert primary['title'].startswith('2. Primary Application Module')
         primary_html = output.read('primary_module.html').decode()
