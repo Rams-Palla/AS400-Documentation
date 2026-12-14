@@ -4,7 +4,7 @@ The CLI snapshots an approved IBM i source export and generates a searchable Dox
 
 ## Current local review draft
 
-[Open CLMAPP revision 22 on port 8030](http://127.0.0.1:8030/). The draft uses the direct Azure runtime and the `AS400_CLMAPP_Synthetic_Source.zip` snapshot. [Revision 22 ZIP](.runtime/targeted-evidence-8030/targeted-evidence-v22.zip)
+[Open CLMAPP revision 28 on port 8030](http://127.0.0.1:8030/). The draft uses the direct Azure runtime and the `AS400_CLMAPP_Synthetic_Source.zip` snapshot. [Revision 28 ZIP](.runtime/targeted-evidence-8030/targeted-evidence-v28.zip) · [GAP-01 calculation accuracy](docs/gap-01-calculations.md#calculation-control-accuracy)
 
 To reopen the saved draft when the viewer is stopped, run:
 
@@ -13,7 +13,7 @@ $env:APP_MODE = 'local'
 $env:AGENT_RUNTIME = 'direct'
 $env:APP_DATA = '.runtime/targeted-evidence-8030'
 $project = 'c7b640ffb25f4205ab1f272735243264'
-$revision = 22
+$revision = 28
 $viewerPort = 8030
 .\.venv\Scripts\python.exe -m app.cli serve $project --draft $revision --port $viewerPort
 ```

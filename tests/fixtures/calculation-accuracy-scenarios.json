@@ -1,0 +1,41 @@
+[
+  {
+    "member": "CLMPAYI.SQLRPGLE",
+    "lines": [],
+    "forbidden_prose": ["recovered amount", "independent approver"],
+    "required_prose": ["NORESERVE", "ASSESSCAP", "IFLIMIT", "(?:update|mark).{0,50}CPAY"],
+    "expected_guards": [[23, "NORESERVE", "return"], [24, "ASSESSCAP", "return"], [25, "IFLIMIT", "return"]],
+    "cases": [
+      {"name": "Reserve and net exceeded", "values": {"paid": 50, "amt": 100, "reserve": 120, "net": 125}, "outcome": "NORESERVE"},
+      {"name": "Reserve passes, net exceeded", "values": {"paid": 50, "amt": 100, "reserve": 150, "net": 149}, "outcome": "ASSESSCAP"},
+      {"name": "Financial limits pass, interface limit exceeded", "values": {"paid": 0, "amt": 1000000000, "reserve": 1000000000, "net": 1000000000}, "outcome": "IFLIMIT"},
+      {"name": "All three guards pass at equality", "values": {"paid": 0, "amt": 999999999.99, "reserve": 999999999.99, "net": 999999999.99}, "outcome": "continue"}
+    ]
+  },
+  {
+    "member": "CLMAUTH.SQLRPGLE",
+    "lines": [],
+    "forbidden_prose": ["recovered amount"],
+    "required_prose": ["\\bOK\\b", "approver.{0,120}(?:active|authority|sufficient|limit)"],
+    "expected_guards": [[21, null, "branch"], [22, "APPROVAL", "return"], [24, "APPROVAL", "return"], [25, "APPROVAL", "assign"]],
+    "cases": [
+      {"name": "Independent approver has sufficient authority", "values": {"act": "RA", "amt": -110, "lim": 100, "ap": "APPROVER", "who": "ACTOR"}, "updates": {"23": {"sqlcode": 0, "activeFlag": "Y", "fin": "Y", "lim": 110}}, "initial": "OK", "outcome": "OK"},
+      {"name": "Independent approver has insufficient authority", "values": {"act": "PQ", "amt": 110, "lim": 100, "ap": "APPROVER", "who": "ACTOR"}, "updates": {"23": {"sqlcode": 0, "activeFlag": "Y", "fin": "Y", "lim": 109}}, "initial": "OK", "outcome": "APPROVAL"},
+      {"name": "Approver lookup fails", "values": {"act": "RA", "amt": 110, "lim": 100, "ap": "APPROVER", "who": "ACTOR"}, "updates": {"23": {"sqlcode": 100}}, "initial": "OK", "outcome": "APPROVAL"},
+      {"name": "Approver is the actor", "values": {"act": "RA", "amt": 110, "lim": 100, "ap": "ACTOR", "who": "ACTOR"}, "initial": "OK", "outcome": "APPROVAL"}
+    ]
+  },
+  {
+    "member": "RECON.SQL",
+    "lines": [3],
+    "forbidden_prose": ["recoverable amount"],
+    "required_prose": ["recovered amount", "(?:exclude|excluded).{0,80}(?:none|all|no operand)"],
+    "predicate_line": 3,
+    "predicate_terms": ["F.PAIDAMT<>", "P.PAYSTAT='I'", "F.RESAMT<F.PAIDAMT", "F.RECAMT>F.PAIDAMT"],
+    "cases": [
+      {"name": "Paid amount matches, no other exception", "values": {"F.PAIDAMT": 100, "F.RESAMT": 100, "F.RECAMT": 100, "issued_total": 100}, "outcome": false},
+      {"name": "Paid amount matches, reserve below paid", "values": {"F.PAIDAMT": 100, "F.RESAMT": 99, "F.RECAMT": 100, "issued_total": 100}, "outcome": true},
+      {"name": "Paid amount matches, recovered exceeds paid", "values": {"F.PAIDAMT": 100, "F.RESAMT": 100, "F.RECAMT": 101, "issued_total": 100}, "outcome": true}
+    ]
+  }
+]

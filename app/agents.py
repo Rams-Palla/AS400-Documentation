@@ -79,10 +79,39 @@ class CalculationExample(Contract):
     result: str
 
 
+class CalculationGuard(Contract):
+    line: int
+    condition: str
+    result: str | None
+    disposition: Literal["branch", "assign", "return"]
+
+
+class CalculationPredicate(Contract):
+    line: int
+    predicate: str
+
+
+class CalculationControl(Contract):
+    guards: list[CalculationGuard]
+    predicates: list[CalculationPredicate]
+
+
+class CalculationReviewDetail(Contract):
+    kind: Literal["technical processing"]
+    purpose: str
+    formula: str
+    preconditions: list[str]
+    steps: list[str]
+    branches: list[DecisionBranch]
+    outputs: list[str]
+    calculation: CalculationControl
+
+
 class CalculationDetail(Contract):
     expressions: list[str]
     inputs: list[CalculationInput]
     example: CalculationExample | None = None
+    control: CalculationControl | None = None
 
 
 class ManualDetail(Contract):
@@ -1160,6 +1189,7 @@ def refine_material_documentation(discovery, preceding, feedback, cache, sources
 def refine_calculations(discovery, preceding, feedback, cache, sources):
     """Keep accepted findings intact and author only source-indexed calculations."""
     from .calculations import calculation_sites, verify_note
+    from .calculation_control import narrative_conflicts, source_control, validate_control
 
     if AGENT_RUNTIME != "direct" or sources is None:
         raise ValueError("Calculation refinement requires the direct hybrid runtime and original source evidence.")
@@ -1167,6 +1197,17 @@ def refine_calculations(discovery, preceding, feedback, cache, sources):
     sites_by_path = {path: sites for path in sources.index() if (sites := calculation_sites(
         path, sources.paths[path]["kind"], sources.lines(path)))}
     existing = {note["id"]: note for note in preceding.get("calculation_documentation", [])}
+    review = {}
+    for member, lines in json.loads(os.getenv("IBMI_CALCULATION_REVIEW", "{}")).items():
+        path = member if member in sites_by_path else next(
+            (path for path in sites_by_path if path.rsplit("/", 1)[-1].casefold() == member.casefold()
+             and sum(other.rsplit("/", 1)[-1].casefold() == member.casefold() for other in sites_by_path) == 1), None)
+        if not path or not isinstance(lines, list) or any(type(line) is not int or line < 1 for line in lines):
+            raise ValueError("Calculation review requires a unique source member and optional exact site lines.")
+        selected = [site for site in sites_by_path[path] if not lines or site["line"] in lines]
+        if not selected or lines and set(lines) != {site["line"] for site in selected}:
+            raise ValueError("Calculation review lines must match indexed source expressions.")
+        review[path] = selected
     covered = {site for note in existing.values() if not note["missing_detail"] for site in note["sites"]}
     claims = preceding["claims"]
     taxonomy = sorted({row["feature"] for row in claims if row.get("feature")
@@ -1179,13 +1220,43 @@ def refine_calculations(discovery, preceding, feedback, cache, sources):
     limit = max(1, min(24, int(os.getenv("IBMI_CALCULATION_MEMBER_LIMIT", "12"))))
     budget = semantic_context_budget()
     contexts = []
+    controls = {}
     for path, sites in sorted(sites_by_path.items(), key=lambda item: (-len(item[1]), item[0])):
-        pending = [site for site in sites if site["id"] not in covered]
+        pending = review.get(path, []) if review else [site for site in sites if site["id"] not in covered]
         if not pending or len(contexts) >= limit:
             continue
         candidate_lines = {site["line"] for site in pending}
         spans = sorted(sources.spans(path), key=lambda ref: (
             not any(ref["start"] <= line <= ref["end"] for line in candidate_lines), ref["start"]))
+        if path in review:
+            control = source_control(sources.lines(path), sources.paths[path]["kind"], pending)
+            controls[path] = control
+            if control["predicates"]:
+                # Give the author only the selected statements. Keep the original
+                # evidence ID so citations still resolve against the snapshot.
+                first = min(item["line"] - 1 for item in control["predicates"])
+                end = max(item["end"] for item in control["predicates"])
+                spans = [{**ref, "start": lo, "end": hi,
+                          "source": "\n".join(ref["source"].splitlines()[lo - ref["start"]:hi - ref["start"] + 1])}
+                         for ref in spans if (lo := max(ref["start"], first)) <= (hi := min(ref["end"], end))]
+            contexts.append(AgentContext(evidence=spans, claims=[], feedback=feedback, sections=["programs"],
+                static_hints=[{"source_control": control}, *pending], capabilities=[],
+                scope=f"Calculation control correction for {path}. Write exactly one replacement narrative for "
+                "the listed calculations only. Write concise maintenance prose with plain business terms, and use "
+                "the evidence field for citations. Copy source_control guards and predicates exactly into "
+                "detail.calculation using the response schema fields. " + (
+                    "Describe the aggregate and the full WHERE truth conditions. Describe each OR operand as "
+                    "independently sufficient for inclusion, with exclusion only when no operand is true. Each "
+                    "logical step describes one source expression, with no claim about runtime evaluation order, "
+                    "procedural guards, validation success, assigned status or downstream consumers."
+                    if control["predicates"] else
+                    "Describe the indexed calculations and the ordered guards that govern them. State which "
+                    "conditions immediately return and which only assign a result. Give an explicit success "
+                    "decision and output for each nested validation that can pass, naming the conditions and "
+                    "retained result. Treat preceding lookups as prerequisites unless they occur within the "
+                    "selected validation. When guards pass, identify the next source operation. In the narrative "
+                    "use the source-defined result exactly and omit surrounding SQL filters and error processing.")))
+            continue
         support, _ = source_support(discovery, sources, path, limit=budget // 4)
         evidence, size = [], 0
         for ref in [*spans, *support]:
@@ -1227,8 +1298,36 @@ def refine_calculations(discovery, preceding, feedback, cache, sources):
     outputs, metrics, _ = asyncio.run(refine()) if contexts else ([], {"requests": 0, "cache_hits": 0,
                                                                    "input_tokens": 0, "output_tokens": 0}, None)
     rejected = 0
+    replacements = {}
     for output in outputs:
         for row in output["claims"]:
+            if review:
+                refs = [ref for ident in row["evidence"] if (ref := sources.resolve(ident))]
+                paths = {ref["path"] for ref in refs}
+                if len(paths) != 1 or (path := next(iter(paths))) not in controls:
+                    rejected += 1
+                    continue
+                detail = row["detail"] or {}
+                authored = (detail.get("calculation") or {}).get("control") or {}
+                control = controls[path]
+                cited = [(ref["start"], ref["end"]) for ref in refs]
+                errors = validate_control(control, authored, cited) + narrative_conflicts(control, detail)
+                fields = ("purpose", "formula", "preconditions", "steps", "branches", "outputs")
+                selected = {site["id"] for site in review[path]}
+                template = next((note for note in existing.values() if note["path"] == path
+                                 and not note["missing_detail"] and set(note["sites"]) == selected), None)
+                if errors or not template or not all(detail.get(key) for key in fields):
+                    rejected += 1
+                    continue
+                merged = {**template["detail"], **{key: detail[key] for key in fields}}
+                merged["calculation"] = {**template["detail"]["calculation"], "control": authored}
+                extra = [{"path": path, "evidence_id": ref["id"], "start": ref["start"],
+                          "end": ref["end"], "role": "direct"} for ref in refs]
+                locations = list({(loc["evidence_id"], loc["start"], loc["end"], loc["role"]): loc
+                                  for loc in [*template["locations"], *extra]}.values())
+                replacements[path] = {**template, "text": row["text"], "detail": merged,
+                                      "locations": locations, "source_control": control}
+                continue
             direct_members = {ref["path"] for item in (row.get("detail") or {}).get("evidence_locations", [])
                               if item["role"] == "direct" and (ref := sources.resolve(item["evidence_id"]))}
             legacy = [claim for path in sorted(direct_members) for claim in by_member[path] if any(
@@ -1240,13 +1339,22 @@ def refine_calculations(discovery, preceding, feedback, cache, sources):
                     existing[note["id"]] = note
             else:
                 rejected += 1
+    if review:
+        for path, note in replacements.items():
+            selected = set(note["sites"])
+            if any(selected.intersection(old["sites"]) and not set(old["sites"]) <= selected for old in existing.values()):
+                raise ValueError("Calculation review cannot partially replace an accepted note.")
+            existing = {ident: old for ident, old in existing.items() if not selected.intersection(old["sites"])}
+            existing[note["id"]] = note
     return {**preceding, "calculation_documentation": list(existing.values()),
             "calculation_gaps": list(dict.fromkeys(gap for output in outputs for gap in output["gaps"])),
             "metrics": {**metrics, "agent": "A3", "runtime": DIRECT_RUNTIME,
                          "material_refinement": preceding.get("metrics", {}).get("material_refinement", {}),
                          "duration_ms": round((time.monotonic() - started) * 1000),
                          "calculation_refinement": {"selected_members": len(contexts), "accepted": len(existing),
-                                                    "rejected": rejected}}}
+                                                    "rejected": rejected,
+                                                    "reviewed_members": sorted(replacements),
+                                                    "unresolved_review_members": sorted(review.keys() - replacements.keys())}}}
 
 
 def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, section=None):

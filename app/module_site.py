@@ -765,6 +765,20 @@ class BusinessSite:
                 part.extend(["<h5>Validation and decision logic</h5>",
                              rows(["Condition", "Action", "Outcome"],
                                   ([item["condition"], item["action"], item.get("outcome")] for item in detail["branches"]))])
+            if control := note.get("source_control"):
+                if control["guards"]:
+                    labels = {"branch": "Evaluate the branch", "assign": "Assign the result and continue",
+                              "return": "Return immediately"}
+                    part.extend(["<h5>Source-checked control order</h5>",
+                                 rows(["Condition", "Enclosing guards", "Effect when true", "Result code", "Source"],
+                                      ([guard["condition"] or "Else", ", ".join(map(str, guard["parents"])),
+                                        labels[guard["disposition"]], guard["result"], self.cite(path, guard["line"])]
+                                       for guard in control["guards"]))])
+                if control["predicates"]:
+                    part.append("<h5>Source-checked SQL predicate</h5>")
+                    for predicate in control["predicates"]:
+                        part.extend([paragraph(predicate["predicate"]), list_items([
+                            self.cite(path, predicate["line"]), self.cite(path, predicate["end"])])])
             if detail.get("precision_rounding"):
                 part.extend(["<h5>Numeric behaviour</h5>", paragraph(detail["precision_rounding"])])
             if example := calculation.get("example"):
@@ -1329,10 +1343,13 @@ WARN_IF_UNDOCUMENTED = NO
         "sites": [{**entry, "status": "evidence qualified" if any(not note["missing_detail"] for note in per_site[entry["id"]])
                    else "incomplete" if per_site[entry["id"]] else "missing authored documentation",
                    "documentation": [note["id"] for note in per_site[entry["id"]]],
+                   "control_validation": "source checked" if any(note.get("source_control") for note in per_site[entry["id"]])
+                   else "not independently validated",
                    "reference": f'{file_key(entry["path"])}.html#{file_key(entry["path"])}_calculations',
                    "source": f'{source_key(entry["path"])}.html#L{entry["line"]}'}
                   for entries in site.calculation_sites.values() for entry in entries],
         "limitations": site.doc.get("calculation_gaps", []),
+        "control_validation_scope": "Exact control structures and citations are checked for targeted notes.",
         "independent_semantic_validation": "not validated",
     })
     assets["maintenance-journeys.json"] = encode({

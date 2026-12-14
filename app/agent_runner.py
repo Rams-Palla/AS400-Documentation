@@ -6,7 +6,7 @@ from functools import lru_cache
 
 from pydantic import ValidationError, create_model
 
-from .agents import AgentContext, SourceAuthorOutput, SourceClaim, blueprint, output_contract
+from .agents import AgentContext, CalculationReviewDetail, SourceAuthorOutput, SourceClaim, blueprint, output_contract
 from .config import ROOT
 from .direct import InvocationResult
 from .rework import ReworkInput, ReworkPlan
@@ -47,9 +47,11 @@ def restore_evidence_ids(output, aliases):
 
 
 @lru_cache(maxsize=64)
-def scoped_author_contract(sections, references):
+def scoped_author_contract(sections, references, calculation_review=False):
     section = Enum("RequestedSection", {f"section_{i}": value for i, value in enumerate(sections)}, type=str)
     fields = {"section": (section, ...)}
+    if calculation_review:
+        fields["detail"] = (CalculationReviewDetail, ...)
     if references:
         evidence = Enum("RequestEvidence", {f"ref_{i}": value for i, value in enumerate(references)}, type=str)
         fields["evidence"] = (list[evidence], ...)
@@ -68,6 +70,13 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads):
         prompt = f"{instructions}\n\nFor this request, perform only the feedback routing task below.\n{task}"
         return Agent(client=client, name=role, instructions=prompt), ReworkPlan
     profile, prompt, tool_registry, _ = blueprint(role)
+    calculation_review = role == "A3" and context.scope.startswith("Calculation control correction for ")
+    if calculation_review:
+        schema = scoped_author_contract(tuple(context.sections), tuple(ref["id"] for ref in context.evidence), True)
+        return Agent(client=client, name=role, instructions=(
+            "You are A3, the IBM i documentation author. Correct only the scoped calculation. "
+            "The original source controls the technical narrative. Follow the request scope exactly."
+        )), schema
     if role == "A3" and sources is not None:
         prompt += "\n\n" + (ROOT / "blueprints/golden/business-site-authoring.md").read_text(encoding="utf-8")
     allowed = {entry["id"]: entry for entry in context.evidence}
@@ -145,6 +154,10 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
         else:
             break
     data = result.model_dump(mode="json")
+    if role == "A3" and not feedback_routing and context.scope.startswith("Calculation control correction for "):
+        for claim in data["claims"]:
+            detail = claim["detail"]
+            detail["calculation"] = {"expressions": [], "inputs": [], "control": detail["calculation"]}
     if aliases:
         data = restore_evidence_ids(data, aliases)
     return InvocationResult(role=role, model=model, data=data,
