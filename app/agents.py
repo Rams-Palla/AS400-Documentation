@@ -334,10 +334,12 @@ def batches(items, limit):
 
 
 async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_rate=None, allow_partial=False):
+    from .operation_model import CanonicalSynthesis, SCOPE
+
     settings = direct_settings()
     assets = blueprint(agent_id)
     lifecycle = assets[3]
-    schema = output_contract(agent_id, sources is not None)
+    default_schema = output_contract(agent_id, sources is not None)
     totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": None,
               "model": settings["primary"], "cache_hits": 0}
     rate = lane_rate if lane_rate is not None else int(os.getenv("FOUNDRY_TPM_PER_LANE", "18000"))
@@ -351,6 +353,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
         agent = None
         while (item := pending.popleft() if pending else next(work, None)) is not None:
             batch_number, context = item
+            canonical = agent_id == "A3" and context.scope == SCOPE
+            schema = CanonicalSynthesis if canonical else default_schema
             payload = context.model_dump(mode="json")
             if sources is None:
                 for name in ("static_hints", "related_members"):
@@ -423,6 +427,12 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             totals["input_tokens"] += result.input_tokens
             totals["output_tokens"] += result.output_tokens
             value = schema.model_validate(result.data).model_dump()
+            if canonical:
+                value = redact_record(value)
+                if cache:
+                    store.put(key, encode(value))
+                outputs.append(value)
+                continue
             for name in ("claims", "gaps", "issues", "verdicts"):
                 if name in value:
                     value[name] = redact_record(value[name])
@@ -1357,7 +1367,34 @@ def refine_calculations(discovery, preceding, feedback, cache, sources):
                                                     "unresolved_review_members": sorted(review.keys() - replacements.keys())}}}
 
 
-def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, section=None):
+def refine_operations(discovery, preceding, feedback, cache, sources, scope, prior=(), *, require_operations=True):
+    from .operation_model import combine_proposals, member_aliases, synthesis_context, validate_synthesis
+
+    if AGENT_RUNTIME != "direct" or sources is None:
+        raise ValueError("Canonical operation synthesis requires direct A3 and an original source snapshot.")
+    existing = preceding.get("canonical_operations")
+    aliases = member_aliases(discovery["inventory"])
+    selected = set()
+    if existing and require_operations:
+        for name in filter(None, map(str.strip, os.getenv("IBMI_OPERATION_REVIEW", "").split(","))):
+            matches = [path for path in aliases.values() if name == path or name.casefold() == path.rsplit("/", 1)[-1].casefold()]
+            if len(matches) != 1:
+                raise ValueError("Operation review requires a unique source filename or exact path.")
+            selected.add(matches[0])
+    context = synthesis_context(discovery, sources, [*preceding["claims"], *(row for role in prior for row in role["claims"])],
+                                feedback, selected, existing)
+    outputs, metrics, _ = asyncio.run(remote_analysis("A3", [context], cache, sources))
+    proposal = combine_proposals(existing, outputs[0], selected, aliases) if selected else outputs[0]
+    canonical = validate_synthesis(proposal, discovery, sources, scope)
+    if require_operations and not canonical["operations"]:
+        raise ValueError("A3 returned no operations with source-backed primary ownership.")
+    return {**preceding, "canonical_operations": canonical,
+            "metrics": {**metrics, "agent": "A3", "runtime": DIRECT_RUNTIME,
+                         "ownership_synthesis": {"operations": len(canonical["operations"]),
+                                                 "components": len(canonical["components"])}}}
+
+
+def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, section=None, application_scope=None):
     started = time.monotonic()
     profile, _, _, lifecycle = blueprint(agent_id)
     sections = [section] if section else profile["sections"]
@@ -1499,6 +1536,12 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
     result["metrics"] = {**totals, "targeted_reanalysis": refinement_metrics, "agent": agent_id, "blueprint": profile["version"], "schema": schema_version,
                          "runtime": DIRECT_RUNTIME if AGENT_RUNTIME == "direct" else "Deterministic local runner",
                          "duration_ms": round((time.monotonic() - started) * 1000)}
+    if agent_id == "A3" and section is None and application_scope and sources is not None and AGENT_RUNTIME == "direct":
+        canonical = refine_operations(discovery, result, feedback, cache, sources, application_scope, prior,
+                                      require_operations=False)
+        result["canonical_operations"] = canonical["canonical_operations"]
+        add_metrics(result["metrics"], canonical["metrics"])
+        result["metrics"]["ownership_synthesis"] = canonical["metrics"]["ownership_synthesis"]
     record("agent.duration", result["metrics"]["duration_ms"], {"agent": agent_id}, unit="ms")
     record("agent.input_tokens", totals["input_tokens"], {"agent": agent_id}, kind="counter")
     record("agent.output_tokens", totals["output_tokens"], {"agent": agent_id}, kind="counter")

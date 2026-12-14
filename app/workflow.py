@@ -187,7 +187,11 @@ def execute(store, task, agent=None):
                                               and row.get("origin") != "dependency index"], "gaps": []})
             material = bool(selected and selected["section"] == "material-gaps")
             calculations = bool(selected and selected["section"] == "calculation-gaps")
-            if calculations:
+            operations = bool(selected and selected["section"] == "operation-ownership")
+            if operations:
+                from .agents import refine_operations
+                result = refine_operations(discovery, preceding, feedback, cache, sources, project["name"], inputs)
+            elif calculations:
                 from .agents import refine_calculations
                 result = refine_calculations(discovery, preceding, feedback, cache, sources)
             elif material:
@@ -197,8 +201,8 @@ def execute(store, task, agent=None):
                                                        run["revision"], preserved)
             else:
                 result = run_agent("A3", discovery, inputs, feedback, cache, sources,
-                                   section=selected["section"] if selected else None)
-            if selected and not (material or calculations):
+                                   section=selected["section"] if selected else None, application_scope=project["name"])
+            if selected and not (material or calculations or operations):
                 fresh_claims = result["claims"]
                 ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}
                 result["claims"] = [
@@ -211,6 +215,9 @@ def execute(store, task, agent=None):
                                               for edge in result.get("source_edges", [])]
                 elif "source_edges" in preceding:
                     result["source_edges"] = preceding["source_edges"]
+                for retained in ("canonical_operations", "calculation_documentation", "calculation_gaps"):
+                    if retained in preceding:
+                        result[retained] = preceding[retained]
         else:
             draft = get_input(store, run, "documentation")
             result = local_review(discovery, draft, sources)
@@ -227,7 +234,7 @@ def execute(store, task, agent=None):
         evidence = get_input(store, run, "evidence")
         selected = run.get("documentation_rework", {})
         previous = None
-        if sources is not None and selected.get("section") in {"material-gaps", "calculation-gaps"} and selected.get("preservation_key"):
+        if sources is not None and selected.get("section") in {"material-gaps", "calculation-gaps", "operation-ownership"} and selected.get("preservation_key"):
             from .semantic_recovery import carry_previous
             previous = read_json(store, selected["preservation_key"])
             restored, recovery = carry_previous(author["claims"], previous, sources)
@@ -439,13 +446,13 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
                 from .agents import TITLES
                 previous = run["artifacts"].get("documentation")
                 if (target != "documentation" or not previous
-                        or section not in {*TITLES, "material-gaps", "calculation-gaps"}
+                        or section not in {*TITLES, "material-gaps", "calculation-gaps", "operation-ownership"}
                         or section in {"traceability", "quality"}):
                     raise Conflict("Select an authored section and rerun from documentation after a draft exists.")
                 retained_key = run.get("documentation_rework", {}).get("preservation_key")
                 run["documentation_rework"] = {"section": section, "key": previous["key"],
                                                "review_key": run["artifacts"].get("evidence", {}).get("key")}
-                if section == "calculation-gaps" and retained_key:
+                if section in {"calculation-gaps", "operation-ownership"} and retained_key:
                     run["documentation_rework"]["preservation_key"] = retained_key
                 if section == "material-gaps":
                     run["validation_profile"] = "pragmatic-strict"

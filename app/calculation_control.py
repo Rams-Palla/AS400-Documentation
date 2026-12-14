@@ -15,7 +15,7 @@ def tokens(text):
     return tuple(word if word.startswith(("'", '"')) else word.upper() for word in TOKENS.findall(text))
 
 
-def _sql_words(sql):
+def sql_words(sql):
     """Yield top-level SQL words, respecting CASE and nested queries."""
     depth = cases = 0
     for match in TOKENS.finditer(sql):
@@ -35,11 +35,11 @@ def _sql_words(sql):
 def boolean_shape(predicate):
     """Describe Boolean precedence without interpreting SQL operands or subqueries."""
     predicate = predicate.strip()
-    if predicate.startswith("(") and predicate.endswith(")") and not list(_sql_words(predicate)):
+    if predicate.startswith("(") and predicate.endswith(")") and not list(sql_words(predicate)):
         return boolean_shape(predicate[1:-1])
     splits = {"OR": [], "AND": []}
     between = False
-    for word, start, end in _sql_words(predicate):
+    for word, start, end in sql_words(predicate):
         if word == "BETWEEN":
             between = True
         elif word == "AND" and between:
@@ -63,7 +63,7 @@ def _sql_predicates(lines, selected):
     sql = mask_sql_comments("\n".join(lines))
     statements = []
     start = 0
-    ends = [left for word, left, _ in _sql_words(sql) if word == ";"]
+    ends = [left for word, left, _ in sql_words(sql) if word == ";"]
     for end in [*ends, len(sql)]:
         text = sql[start:end]
         first = sql.count("\n", 0, start) + 1
@@ -71,7 +71,7 @@ def _sql_predicates(lines, selected):
         start = end + 1
         if not any(first <= line <= last for line in selected):
             continue
-        words = list(_sql_words(text))
+        words = list(sql_words(text))
         if not words or words[0][0] != "SELECT":
             continue
         for index, (word, left, right) in enumerate(words):

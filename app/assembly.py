@@ -300,6 +300,15 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
         ])
     doc["calculation_documentation"] = redact_record(published_notes(author.get("calculation_documentation", [])))
     doc["calculation_gaps"] = redact_record(author.get("calculation_gaps", []))
+    if "canonical_operations" in author:
+        from .operation_model import reconcile_operation_relationships, supporting_sql_views
+
+        canonical = author["canonical_operations"]
+        if original is not None:
+            lines = {path: original.lines(path) for path in original.index()}
+            canonical = reconcile_operation_relationships(canonical, [*discovery["edges"], *edges], lines)
+            canonical["supporting_definitions"] = supporting_sql_views(doc["inventory"], lines, doc["calculation_sites"])
+        doc["canonical_operations"] = canonical
     doc["data_access"], doc["field_usage"], doc["screen_formats"] = source_references(doc, original)
     if sources is not None:
         ledger = doc["source_coverage_ledger"] = coverage_ledger(discovery, sources, claims)
@@ -365,6 +374,10 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
             row["implementations"] = sorted(set(row["implementations"]) |
                                             {ref["path"] for ref in by_claim[claim["id"]]["evidence"]})
     model = doc["developer_maintenance"] = developer_index(doc, original)
+    if original is not None and doc.get("canonical_operations"):
+        from .functional_workflows import build_workflows
+
+        doc["functional_workflows"] = build_workflows(doc, original, discovery)
     focus = defaultdict(set)
     for site in model["troubleshooting"]:
         for ident in [*site["rules"], *site["programs"]]:
@@ -528,8 +541,9 @@ def dot_source(graph):
         label = "/".join(filter(None, (node["library"], node["member"])))
         label += "\n" + node["kind"] if node["kind"] else ""
         target = f', URL={json.dumps(node["url"])}, target="_top"' if node.get("url") else ""
+        appearance = "".join(f", {key}={json.dumps(node[key])}" for key in ("shape", "fillcolor") if node.get(key))
         lines.append(f'{node["id"]} [label={json.dumps(label, ensure_ascii=False)}, '
-                     f'tooltip={json.dumps(node["path"], ensure_ascii=False)}{target}];')
+                     f'tooltip={json.dumps(node["path"], ensure_ascii=False)}{target}{appearance}];')
     for edge in graph["connections"]:
         lines.append(f'{edge["source"]} -> {edge["target"]} [label={json.dumps(edge["type"])}];')
     return "\n".join([*lines, "}"])

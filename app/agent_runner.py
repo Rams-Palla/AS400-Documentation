@@ -69,7 +69,34 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads):
         task = (ROOT / "blueprints/agents/A3/rework.md").read_text(encoding="utf-8")
         prompt = f"{instructions}\n\nFor this request, perform only the feedback routing task below.\n{task}"
         return Agent(client=client, name=role, instructions=prompt), ReworkPlan
+    from .operation_model import BusinessOperation, CanonicalSynthesis, SCOPE
+
     profile, prompt, tool_registry, _ = blueprint(role)
+    if role == "A3" and context.scope == SCOPE:
+        entries = [row["id"] for item in context.static_hints for row in item.get("conditional_calls", [])]
+        schema = CanonicalSynthesis
+        if entries:
+            dispatch = Enum("DispatchIdentifier", {ident: ident for ident in entries}, type=str)
+            operation = create_model("SourcedBusinessOperation", __base__=BusinessOperation, dispatch=(list[dispatch], ...))
+            schema = create_model("CanonicalOwnershipResponse", __base__=CanonicalSynthesis, operations=(list[operation], ...))
+        return Agent(client=client, name=role, instructions=(
+            "You are the application-wide IBM i business operation author. Begin with conditional_calls. For each "
+            "entry that selects a transaction or interface action, describe the distinct business operation under "
+            "its implementing target. Copy the D identifier alone into dispatch and use the target M identifier "
+            "alone in implementation. If multiple actions invoke the same member, produce separate operations "
+            "with the ranges for their different effects. A dispatch is entry evidence; the implementation range "
+            "belongs in the actual handler. Distinguish guarded common prerequisites from independently dispatched "
+            "transactions. A dedicated authorization decision can be an operation and a prerequisite for many "
+            "transactions. Relate that service to each applicable downstream operation as an authorization "
+            "dependency. Use components for build, initialization, menu routing, scheduling, and batch or "
+            "transaction orchestration. Do not put those components in primary implementation. Treat isolated "
+            "validations and called utility routines as supporting unless they deliver a separately meaningful "
+            "business outcome. Include independent interface, inquiry and reporting activities evidenced in the "
+            "original source. Assign coherent modules based on purpose and outcome. Use short business verbs and "
+            "nouns as names, with no program aliases, action codes or technical suffixes in the title. Use exact "
+            "source ranges spanning the significant implementation, and describe the business outcome. "
+            "Use the supplied original source and accepted context only."
+        )), schema
     calculation_review = role == "A3" and context.scope.startswith("Calculation control correction for ")
     if calculation_review:
         schema = scoped_author_contract(tuple(context.sections), tuple(ref["id"] for ref in context.evidence), True)
@@ -109,10 +136,11 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads):
 
 async def run_role(role, payload, client, model, *, feedback_routing=False, sources=None):
     from agent_framework.exceptions import ChatClientException
+    from .operation_model import SCOPE
 
     context = (ReworkInput if feedback_routing else AgentContext).model_validate(payload)
     aliases = {}
-    if role == "A3" and sources is not None and not feedback_routing:
+    if role == "A3" and sources is not None and not feedback_routing and context.scope != SCOPE:
         context, aliases = alias_request_evidence(context)
     source_reads = []
     agent, schema = make_agent(role, context, client, feedback_routing, sources, source_reads)

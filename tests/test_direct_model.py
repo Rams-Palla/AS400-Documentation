@@ -61,6 +61,10 @@ def model_wire(monkeypatch, incomplete_responses):
         schema = response_format["schema"]["properties"]
         if "phase" in schema:
             output = {"phase": "discovery", "reason": "Verify the inventory."}
+        elif "operations" in schema:
+            assert payload["model"] == "gpt-5-mini"
+            assert not payload.get("tools")
+            output = {"modules": [], "operations": [], "components": []}
         else:
             assert payload["model"] == "gpt-5-mini"
             assert payload["tools"][0]["name"] == "lookup_evidence"
@@ -71,6 +75,15 @@ def model_wire(monkeypatch, incomplete_responses):
         messages = [part["text"] for message in payload["input"] if message.get("role") == "user"
                     for part in message["content"] if part.get("type") == "input_text"]
         context = json.loads(messages[0].split("\nReturn one concise")[0])
+        if "operations" in schema:
+            for hint in context["static_hints"]:
+                if hint.get("path") == "DEMO/INQUIRY.RPGLE":
+                    output["modules"].append({"name": "Account inquiry", "purpose": "Review an account", "domain": None})
+                    output["operations"].append({"module": "Account inquiry", "name": "Look up account",
+                        "purpose": "Handle an account selection", "trigger": "The user selects an account",
+                        "outcome": "Blank account selection exits", "dispatch": [], "supporting": [],
+                        "implementation": [{"member": hint["member"], "start": 2, "end": 4,
+                                            "responsibility": "Test the account selection"}]})
         if context.get("scope") == "DEMO/INQUIRY.RPGLE" and "dependencies" in schema and "programs" in context["sections"]:
             evidence, = context["evidence"]
             for section, heading in (("programs", "Load account details"), ("rules", "Reject empty selection")):
