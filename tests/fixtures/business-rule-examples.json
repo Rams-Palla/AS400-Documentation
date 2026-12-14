@@ -1,0 +1,45 @@
+[
+  {
+    "example": "Net payable and clamping",
+    "member": "CLMNET.CBLLE",
+    "expected": ["gross.{0,80}deduct", "negative", "BADAMOUNT", "floor|zero", "ceiling|cap|must not exceed|N-LIMIT"]
+  },
+  {
+    "example": "Assessment floor",
+    "member": "CLMASSESS.SQLRPGLE",
+    "expected": ["net\\s*<\\s*paid\\s*\\+\\s*pending", "ASSESSFLOOR", "GROSSAMT", "NETAMT"]
+  },
+  {
+    "example": "Pending payment eligibility and capacity",
+    "member": "CLMPAYQ.SQLRPGLE",
+    "expected": ["BADAMOUNT|non-positive", "PAYEXISTS|unique", "NORESERVE", "ASSESSCAP", "insert.{0,80}CPAY"]
+  },
+  {
+    "example": "Payment issuance effects",
+    "member": "CLMPAYI.SQLRPGLE",
+    "expected": ["issued|issuance", "status|PAYSTAT", "ledger", "outbound"]
+  },
+  {
+    "example": "Authorization and conditional approval",
+    "member": "CLMAUTH.SQLRPGLE",
+    "expected": ["FINFLAG", "AUTHLIM", "APPROVAL|approver", "active", "distinct|different|self"]
+  },
+  {
+    "example": "Registration eligibility and duplicate prevention",
+    "member": "CLMREG.SQLRPGLE",
+    "related_members": ["CLMTERM.CBLLE"],
+    "expected": ["EXISTS|duplicate", "NOPOLICY|policy validity", "BLOCKED", "NOCOVER"]
+  },
+  {
+    "example": "Closure and reopening",
+    "member": "CLMLIFE.SQLRPGLE",
+    "excluded_operation_for": {"Block close when payments are pending": "Reopen claim"},
+    "expected": ["close", "reopen", "pending", "open diary"]
+  },
+  {
+    "example": "Recovery capacity and resulting writes",
+    "member": "CLMREC.SQLRPGLE",
+    "expected": ["recovered\\s*\\+\\s*amt\\s*>\\s*paid", "RECOVCAP", "update.{0,50}CFEAT", "insert into.{0,20}CLEDGER"],
+    "structured_rules": ["Guard: Recovery capacity check", "Action: Persist recovery and ledger entry"]
+  }
+]

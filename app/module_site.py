@@ -1193,7 +1193,114 @@ class BusinessSite:
             for journey in self.journeys:
                 if operation := self.operation_records.get(journey.get("operation")):
                     operation["maintenance_journeys"].append(journey["rule"])
+        self.add_business_rule_index(primary, technical)
         return self.pages
+
+    def add_business_rule_index(self, primary, technical):
+        from .business_rules import BUSINESS, build_catalog
+
+        operations = [op for op in self.operation_records.values() if "module_id" in op]
+        self.rule_catalog = build_catalog(self.doc, self.modules, operations, self.sources, self.members,
+                                          lambda path: file_key(path) + ".html",
+                                          lambda path, line: f"{source_key(path)}.html#L{line}", self.claim_destinations)
+        catalog = self.rule_catalog
+        if not catalog["rules"]:
+            return
+        page = self.page("business_rule_index", "Business Rule Index", primary)
+        main_link = Link(page.url, page.title)
+        primary.add("application_rule_index", "Business Rule Index", list_items([main_link]))
+        technical.add("technical_rule_index", "Rule implementation and source evidence", list_items([main_link]))
+        groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+        reverse = defaultdict(dict)
+
+        def rule_links(records):
+            return list_items(Link(r["url"], r["title"]) for r in records)
+
+        for rule in catalog["rules"]:
+            business = rule["classification"] in BUSINESS
+            for module in rule["modules"] if business else []:
+                matching = [op for op in rule["operations"] if op["module"] == module["id"]]
+                for op in matching or [{"title": "Operation assignment unresolved", "url": None, "id": None}]:
+                    labels = sorted({c["name"] for c in rule["capabilities"] if op["id"] in c["operations"] or not c["operations"]})
+                    for label in labels or ["Capability assignment under review"]:
+                        groups[(module["name"], module["url"])][label][(op["title"], op["url"])].append(rule)
+            for link in [*rule["modules"], *rule["operations"], *rule["workflows"], *rule["implementations"]]:
+                reverse[link["url"]][rule["id"]] = rule
+            if not business:
+                section = "Unresolved findings" if rule["scope"] == "unresolved review" else "Technical and application controls"
+                groups[(section, None)][rule["scope"]][("", None)].append(rule)
+            elif not rule["modules"]:
+                groups[("Module assignment unresolved", None)]["Business rules"][("", None)].append(rule)
+
+        for (name, module_url), capabilities in sorted(groups.items(), key=lambda group: group[0][0].casefold()):
+            body = [list_items([Link(module_url, name)])] if module_url else []
+            for label, entries in sorted(capabilities.items()):
+                body.append(f"<h4>{esc(label)}</h4>")
+                for (title, target), records in sorted(entries.items(), key=lambda pair: pair[0][0].casefold()):
+                    if title:
+                        body.append(f"<h5>{Link(target, title).html() if target else esc(title)}</h5>")
+                    body.append(rule_links(records))
+            key = "rule_group_" + digest(encode([name, module_url]))[:20]
+            page.add(key, name, "".join(body))
+        for target, records in reverse.items():
+            destination, _, anchor = target.partition("#")
+            if node := self.pages.get(destination.removesuffix(".html")):
+                key = node.key + "_rule_index" + ("_" + anchor if anchor else "")
+                op = self.operation_records.get(target)
+                title = f'{op["title"]} rules and controls' if op else "Rules and controls in the Business Rule Index"
+                node.add(key, title, rule_links(records.values()))
+        page.add("business_rule_records", "Rule details and implementation evidence",
+                 "".join(self.business_rule_record(rule) for rule in catalog["rules"]))
+        page.add("business_rule_aliases", "Previous rule references", "".join(
+            f'<p id="{legacy}">{Link(f"{page.url}#{canonical}", f"Open consolidated rule {canonical}").html()}</p>'
+            for legacy, canonical in catalog["aliases"].items()))
+        page.add("business_rule_catalog_assets", "Catalog and validation",
+                 list_items([Link("business-rule-catalog.json", "Machine-readable catalog"),
+                             Link("business-rule-validation.json", "Deterministic validation and unresolved findings"),
+                             Link("application-agnostic-audit.json", "Application-agnostic implementation audit")]))
+
+    def business_rule_record(self, rule):
+        from .business_rules import DETAIL_LABELS
+
+        ident = rule["id"]
+        body = [f'<h3 id="{ident}" data-rule-field="{ident}-title">{esc(rule["title"])}</h3>',
+                f'<p data-rule-field="{ident}-classification">{esc(rule["classification"])}</p>',
+                paragraph(rule["classification_basis"]),
+                f'<p data-rule-field="{ident}-scope">{esc(rule["scope"])}</p>',
+                f'<p data-rule-field="{ident}-scope-reason">{esc(rule["scope_reason"])}</p>',
+                list_items(cap["name"] for cap in rule["capabilities"]),
+                f'<p data-rule-field="{ident}-capability-reason">{esc(rule["capability_reason"])}</p>',
+                *(f'<p data-rule-field="{ident}-summary-{i}">{esc(text)}</p>' for i, text in enumerate(rule["summary"])),
+                "<dl>" + "".join(f'<dt>{label}</dt><dd data-rule-field="{ident}-{field}">{esc(" · ".join(rule[field]))}</dd>'
+                                for field, label in DETAIL_LABELS.items() if rule[field]) + "</dl>"]
+        for decision in rule["decisions"]:
+            body.append(f'<div id="{decision["id"]}"><h4>Decision</h4>')
+            for key, label in (("condition", "Condition"), ("action", "Action"), ("outcome", "Immediate outcome"),
+                               ("outcome_reason", "Outcome evidence"), ("caller_effect", "Caller effect")):
+                body.append(f'<p><strong>{label}</strong></p><p data-rule-field="{decision["id"]}-{key}">'
+                            f'{esc(decision[key])}</p>')
+            if decision["authored_outcome"] and decision["outcome_status"] == "source verified":
+                body.append(paragraph("Accepted finding context · " + decision["authored_outcome"]))
+            body.append(list_items(Link(ref, "Verified finding source") for ref in decision["evidence"]) + "</div>")
+        body.extend([
+            rows(["Implementation evidence", "Role", "First source line", "Last source line"],
+                 ([Link(ref["member"], ref["path"]), ref["role"], Link(ref["first"], str(ref["start"])),
+                   Link(ref["last"], str(ref["end"]))] for ref in rule["evidence"])),
+            list_items([*(Link(m["url"], m["name"]) for m in rule["modules"]),
+                        *(Link(op["url"], f'{op["title"]} · {op["relationship"]}') for op in rule["operations"]),
+                        *(Link(w["url"], w["title"]) for w in rule["workflows"]),
+                        *(Link(r["url"], r["path"]) for r in rule["implementations"]),
+                        *(Link(r["url"], f'{r["operation"]} · {r["path"]}') for r in rule["data_model"]),
+                        *(Link(r["url"], f'{r["kind"]} · {r["path"]}') for r in rule["dependencies"]),
+                        *(Link(r["url"], f'{r["code"]} · {r["path"]}:{r["line"]}') for r in rule["return_codes"]),
+                        *(Link(c["source"], c["expression"]) for c in rule["calculation_sites"]),
+                        *(Link(f["url"], f'Original finding {f["id"]}') for f in rule["findings"] if f["url"])]),
+            rows(["Workflow", "Transaction scope"], ([Link(w["url"], w["title"]),
+                 ", ".join([scope for scope in ("local", "caller") if w["transaction"].get(scope)]) or "Not evidenced"]
+                 for w in rule["workflows"])),
+            list_items([*rule["review_findings"], *rule["limitations"]]),
+        ])
+        return "<article>" + "".join(body) + "</article>"
 
     def add_operation_aliases(self, parent):
         legacy = BusinessSite({**self.doc, "canonical_operations": None}, self.members, self.sources, {}, False)
@@ -1680,6 +1787,15 @@ WARN_IF_UNDOCUMENTED = NO
         site_model["executable_responsibilities"] = site.canonical["components"]
         site_model["operation_aliases"] = site.operation_aliases
         site_model["supporting_definitions"] = definitions
+    if site.rule_catalog["rules"]:
+        from .business_rules import validate_catalog
+
+        assets["business-rule-catalog.json"] = encode(site.rule_catalog)
+        assets["application-agnostic-audit.json"] = (ROOT / "blueprints/golden/application-agnostic-audit.json").read_bytes()
+        assets["business-rule-validation.json"] = encode(validate_catalog(
+            site.rule_catalog, site.doc["rules"], assets, site.sources, {m["id"] for m in site.modules},
+            {o["id"] for o in site.operation_records.values() if "module_id" in o}))
+        site_model["business_rule_index"] = site.rule_catalog["entry"]
     if site.functional_workflows:
         from .workflow_prerequisites import validate_publication
 

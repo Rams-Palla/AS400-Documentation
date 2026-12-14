@@ -1,0 +1,36 @@
+{
+  "scope": "GAP-04 rule generation, classification, capability mapping, and their upstream rule inputs",
+  "assessment": "No benchmark-specific identifiers or business values are required by the GAP-04 projection. Earlier application-shaped workflow recognizers remain documented exceptions.",
+  "cross_application_validation": "No second end-to-end IBM i application was tested. The warehouse fixture exercises distinct identifiers, result values, and business semantics in isolation.",
+  "production": [
+    {
+      "location": "app/business_rules.py",
+      "scope": "GAP-04 classification, linking, and consolidation",
+      "observed_assumptions": "Generic control keywords, SQL diagnostics, accepted authoring roles, canonical operation and feature metadata, stable IDs and exact source coordinates.",
+      "disposition": "The imported findings and metadata supply domain names, programs, tables, fields, operation codes and thresholds. No benchmark values participate in mapping."
+    },
+    {
+      "location": "app/business_rule_evidence.py",
+      "scope": "GAP-04 immediate outcomes and decision reconstruction",
+      "observed_assumptions": "Verified graph node kinds, SQL write syntax, local transfers, result assignments and conditional edges.",
+      "disposition": "The graph supplies result values, conditions, callers and affected data. Unmatched outcomes remain explicitly unresolved rather than inferred from the fixture."
+    },
+    {
+      "location": "app/workflow_prerequisites.py:81,128,130,148-149,156,247",
+      "scope": "Pre-existing GAP-03 authorization and claim prerequisite recognizers and prose",
+      "observed_assumptions": "Named result codes NOUSER, INACTIVE, SQLERROR, FINAUTH, APPROVAL, NOCLAIM, VERSION, NOTOPEN and NOTCLOSED, and claim-oriented wording.",
+      "disposition": "Retained to preserve the validated GAP-03 contract. GAP-04 uses only the verified shared-workflow relationships and source coordinates; it does not require these values to classify or discover rules."
+    },
+    {
+      "location": "app/workflow_prerequisites.py:281",
+      "scope": "Pre-existing GAP-03 invocation recognition",
+      "observed_assumptions": "A documentation pattern matches wording about a production scheduler.",
+      "disposition": "Retained for GAP-03 compatibility. The GAP-04 catalog does not depend on scheduler wording."
+    }
+  ],
+  "regression_only": [
+    {"location": "tests/fixtures/business-rule-examples.json", "content": "CLMAPP member names, outcomes, and business examples."},
+    {"location": "tests/test_business_rules.py", "content": "Isolated warehouse policy and control examples with unrelated names and values."}
+  ],
+  "method": "Inspect production Python and blueprints for the benchmark program, table, field, operation and status identifiers. Review classification and link construction by reading the source. Results are scoped to the reviewed implementation and not a second application certification."
+}

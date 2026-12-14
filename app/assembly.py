@@ -823,6 +823,8 @@ def package(doc, snapshot=None):
             prerequisite_check = json.loads(raw)
             if prerequisite_check["status"] == "FAIL":
                 release_blockers.append("workflow_prerequisite_consistency")
+        if (raw := assets.get("business-rule-validation.json")) and json.loads(raw)["status"] == "FAIL":
+            release_blockers.append("business_rule_catalog_consistency")
         if doc.get("rules") and not complete_paths and "critical_rule_maintenance_journeys" not in release_blockers:
             release_blockers.append("No complete rule-to-source maintenance path")
         release_report = {"readiness": "Not Ready" if release_blockers else "Maintenance Draft - Structurally Complete",
