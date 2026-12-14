@@ -123,6 +123,14 @@ class BusinessSite:
         self.canonical_by_module = defaultdict(list)
         self.canonical_note_owner = {}
         self.functional_workflows = document.get("functional_workflows", [])
+        from .workflow_prerequisites import effective_narratives, publication
+
+        self.workflow_projection = document.get("workflow_prerequisites", {"preconditions": {}, "shared": {}, "invocation": {}})
+        self.workflow_narratives = effective_narratives(document.get("workflow_narratives", {}), self.workflow_projection)
+        self.workflow_publication = {row["id"]: publication(row, self.workflow_narratives.get(row["id"]), self.workflow_projection)
+                                     for row in self.functional_workflows}
+        self.workflow_narratives = {ident: {**note, "prerequisites": self.workflow_publication[ident]["preconditions"]}
+                                    for ident, note in self.workflow_narratives.items()}
         self.workflows_by_id = {row["id"]: row for row in self.functional_workflows}
         self.workflows_by_operation = defaultdict(list)
         for row in self.functional_workflows:
@@ -584,7 +592,44 @@ class BusinessSite:
     def workflow_links(self, workflows):
         return rows(["Functional workflow", "Implementing entry", "Trigger", "Evidence qualification"],
                     ([Link(f'{row["id"]}.html', row["title"]), self.member(row["path"]),
-                      " · ".join(row["triggers"]), row["status"]] for row in workflows))
+                      self.workflow_narratives.get(row["id"], {}).get("trigger") or " · ".join(row["triggers"]),
+                      row["status"]] for row in workflows))
+
+    def workflow_narrative_sections(self, page, workflow, narrative):
+        from .workflow_narratives import numbered_steps
+
+        steps = {row["id"]: row for row in workflow["graph"]["nodes"]}
+        numbers = {row["id"]: index for index, row in numbered_steps(workflow).items()}
+
+        def references(item):
+            related = [self.cite(ref["path"], ref["line"]) for ref in item.get("caller_sources", [])]
+            used = set()
+            for ident in item["steps"]:
+                step = steps[ident]
+                source = step["source"]
+                related.append(Link(f"{page.url}#{ident}", f'Step {numbers[ident]} · {step["label"]}'))
+                for line in {source["line"], source["end"]} - used:
+                    related.append(self.cite(source["path"], line))
+                    used.add(line)
+            return "<details><summary>Workflow steps and source evidence</summary>" + list_items(related) + "</details>"
+
+        if narrative["prerequisites"]:
+            page.add(workflow["id"] + "_preconditions", "Preconditions", "".join(
+                self.workflow_evidence(item, prefix=f'{item["owner"].capitalize()} · ') + references(item)
+                for item in narrative["prerequisites"]))
+        stages = []
+        for number, stage in enumerate(narrative["stages"], 1):
+            stages.extend([f'<h4>{number}. {esc(stage["title"])}</h4>',
+                           paragraph(stage["entry"]), paragraph(stage["text"]), paragraph(stage["outcome"]), references(stage)])
+        page.add(workflow["id"] + "_functional", "Functional Processing Workflow", "".join(stages))
+        return references
+
+    def workflow_evidence(self, item, prefix=""):
+        links = [Link(item[key], label) for key, label in
+                 (("orchestration", "Caller workflow and dispatch checks"), ("authorization", "Authorize Action workflow and rules"))
+                 if item.get(key)]
+        links.extend(self.cite(ref["path"], ref["line"]) for ref in item.get("sources", []))
+        return f'<p id="{esc(item["id"])}">{esc(prefix + item["text"])}</p>' + list_items(links)
 
     def assess_workflow_graphs(self, workflows):
         assessment = self.contracts_assessed[-1]
@@ -633,6 +678,8 @@ class BusinessSite:
         return diagrams
 
     def add_functional_workflows(self, parent):
+        from .workflow_narratives import numbered_steps
+
         if not self.functional_workflows:
             return
         index = self.page("functional_workflows", "Functional Workflows", parent)
@@ -643,29 +690,56 @@ class BusinessSite:
         operation_links = {row["id"]: row["location"] for row in self.operation_records.values()}
         for workflow in self.functional_workflows:
             node = self.page(workflow["id"], workflow["title"], index)
+            narrative = self.workflow_narratives.get(workflow["id"])
+            publication = self.workflow_publication[workflow["id"]]
             overview = paragraph(workflow["purpose"]) + list_items([self.member(workflow["path"]),
                 *([Link(operation_links[workflow["operation"]], "Canonical business operation")] if workflow["operation"] else [])])
-            overview += rows(["Entry trigger", "Business outcome"], [[" · ".join(workflow["triggers"]), workflow["outcome"] or "See source-supported exits"]])
-            overview += rows(["Prerequisite", "Shared processing source"], ([self.member(row["path"]), self.cite(row["caller"], row["line"])]
-                             for row in workflow["prerequisites"])) + list_items(workflow["limitations"])
+            if context := publication["invocation_context"]:
+                submitter = context["submission"]["workflow"]
+                overview += self.workflow_evidence({"id": workflow["id"] + "_invocation", "text": context["text"],
+                    "sources": [ref for key in ("direct", "submission", "scheduler") for ref in context[key]["sources"]]})
+                overview += list_items([Link(f"{submitter}.html", self.workflows_by_id[submitter]["title"])])
+            elif narrative:
+                overview += rows(["Entry trigger"], [[narrative["trigger"]]])
+            else:
+                overview += rows(["Entry trigger", "Business outcome"], [[" · ".join(workflow["triggers"]), workflow["outcome"] or "See source-supported exits"]])
+            if not publication["preconditions"]:
+                overview += rows(["Prerequisite", "Shared processing source"], ([self.member(row["path"]), self.cite(row["caller"], row["line"])]
+                                 for row in workflow["prerequisites"]))
+            overview += list_items(workflow["limitations"])
             node.add(workflow["id"] + "_entry", "Entry and outcome", overview)
+            for definition in publication["shared_preconditions"]:
+                node.add(definition["id"] + "_section", "Shared caller checks",
+                         self.workflow_evidence(definition))
             graph = workflow["graph"]
             if not graph:
                 continue
+            evidence_links = self.workflow_narrative_sections(node, workflow, narrative) if narrative else None
             related = [self.finding_link(ident) for ident in workflow["findings"]]
             path = workflow["path"]
             if workflow.get("calculation_sites"):
                 related.append(Link(f'{file_key(path)}.html#{file_key(path)}_calculations', "Calculation documentation"))
-            if related:
-                node.add(workflow["id"] + "_evidence", "Business rules and accepted implementation findings", list_items(related))
             ordered = sorted(graph["nodes"], key=lambda row: (row["source"]["line"] if row["source"] else
                 -1 if row["type"] == "start" else float("inf"), row["ordinal"] or 0, row["id"]))
+            numbers = {row["id"]: index for index, row in numbered_steps(workflow).items()}
             for i, name in enumerate(self.workflow_diagrams(workflow, ordered), 1):
                 node.add(name + "_diagram", f"Execution path diagram {i}" if len(ordered) > 24 else "Execution path diagram",
                          self.picture(name, "Source-backed control flow"))
+            local, caller = workflow["transaction"]["local"], workflow["transaction"]["caller"]
+            if local or caller or (narrative and narrative["transactions"]):
+                explanation = "".join(paragraph(item["text"]) + evidence_links(item)
+                                      for item in narrative["transactions"]) if narrative else ""
+                node.add(workflow["id"] + "_transactions", "Transaction control", explanation + rows(["Statement", "Executing member", "Source"],
+                    ([row["type"], self.member(row["path"]), self.cite(row["path"], row["line"])] for row in local)) + rows(
+                    ["Calling workflow with transaction control", "Dispatch source"],
+                    ([Link(f'{row["workflow"]}.html', self.workflows_by_id[row["workflow"]]["title"]), self.cite(row["path"], row["line"])]
+                     for row in caller)))
+            if narrative:
+                node.add(workflow["id"] + "_outcomes", "Success, rejection and alternative outcomes", "".join(
+                    paragraph(f'{item["kind"].capitalize()} · {item["text"]}') + evidence_links(item) for item in narrative["outcomes"]))
             node.add(workflow["id"] + "_steps", "Processing steps and source evidence", table(
                 ["Step", "Source statement", "Source line", "Data and invoked workflows"],
-                ([row["label"], row["statement"] or "", self.cite(row["source"]["path"], row["source"]["line"])
+                ([f'{numbers[row["id"]]}. {row["label"]}' if row["id"] in numbers else row["label"], row["statement"] or "", self.cite(row["source"]["path"], row["source"]["line"])
                   if row["source"] else "Workflow boundary", "; ".join(f'{item["operation"]} {item["target"]}' for item in row.get("data", []))]
                  for row in ordered), [row["id"] for row in ordered])
                 + rows(["Invocation source", "Invoked implementation"],
@@ -675,13 +749,8 @@ class BusinessSite:
             node.add(workflow["id"] + "_transitions", "Decisions, transfers and exits", rows(["From", "Outcome", "To"],
                 ([Link(f'{node.url}#{edge["source"]}', labels[edge["source"]]), edge["label"] or edge["type"],
                   Link(f'{node.url}#{edge["target"]}', labels[edge["target"]])] for edge in graph["transitions"] if edge["type"] != "sequential")))
-            local, caller = workflow["transaction"]["local"], workflow["transaction"]["caller"]
-            if local or caller:
-                node.add(workflow["id"] + "_transactions", "Transaction control", rows(["Statement", "Executing member", "Source"],
-                    ([row["type"], self.member(row["path"]), self.cite(row["path"], row["line"])] for row in local)) + rows(
-                    ["Calling workflow with transaction control", "Dispatch source"],
-                    ([Link(f'{row["workflow"]}.html', self.workflows_by_id[row["workflow"]]["title"]), self.cite(row["path"], row["line"])]
-                     for row in caller)))
+            if related:
+                node.add(workflow["id"] + "_evidence", "Business rules and accepted implementation findings", list_items(related))
 
     def operations(self, node, claims):
         if self.canonical:
@@ -1612,10 +1681,13 @@ WARN_IF_UNDOCUMENTED = NO
         site_model["operation_aliases"] = site.operation_aliases
         site_model["supporting_definitions"] = definitions
     if site.functional_workflows:
+        from .workflow_prerequisites import validate_publication
+
         site_model["functional_workflows"] = [{"id": row["id"], "page": f'{row["id"]}.html',
-                                              "operation": row["operation"], "module": row["module"]}
+                                              "operation": row["operation"], "module": row["module"],
+                                              **site.workflow_publication[row["id"]]}
                                              for row in site.functional_workflows]
-        assets["workflow-contracts.json"] = encode({
+        contracts = {
             "application": [{"id": row["id"], "status": row["status"]} for row in site.workflows_by_operation[None]],
             "modules": [{"id": module["id"], "workflow_ids": [row["id"] for row in site.functional_workflows
                          if row["module"] == module["id"]],
@@ -1628,11 +1700,23 @@ WARN_IF_UNDOCUMENTED = NO
                                 site.workflows_by_id[ident]["status"] == "evidence qualified" for ident in record["workflow_ids"])
                             else "applicable but incomplete" if record["workflow_ids"] else "applicable with missing authored content"}
                            for record in site.operation_records.values()],
-            "workflows": [{**row, "page": f'{row["id"]}.html'} for row in site.functional_workflows],
+            "workflows": [{**row, "page": f'{row["id"]}.html', **site.workflow_publication[row["id"]],
+                            **({"triggers": [note["trigger"]], "outcome": " ".join(item["text"] for item in note["outcomes"]
+                                                                                   if item["kind"] in {"success", "query result"}),
+                                "narrative": note} if (note := site.workflow_narratives.get(row["id"])) else {})}
+                           for row in site.functional_workflows],
+            "narrative_coverage": [{"id": row["id"], "status": "evidence qualified" if row["id"] in site.workflow_narratives
+                                    else "applicable with missing authored content" if row["graph"] else "applicability undetermined"}
+                                   for row in site.functional_workflows],
             "supporting_definitions": [{"id": view["id"], "reference": view["reference"], "status": "not applicable",
                                         "basis": "A SQL view definition provides no runtime entry trigger."} for view in definitions],
             "validation": "Source control structure and coordinates; independent semantic validation is benchmark-scoped.",
-        })
+        }
+        assets["workflow-contracts.json"] = encode(contracts)
+        validation = validate_publication(site.workflow_projection, contracts["workflows"], site_model["functional_workflows"],
+                                          assets, lambda path, line: f'{source_key(path)}.html#L{line}'
+                                          if line in site.sources.get(path, {}) else None)
+        assets["workflow-prerequisite-validation.json"] = encode(validation)
     assets["site-model.json"] = encode(site_model)
     assets["site-contract.json"] = encode(CONTRACT)
     assets["output-contract-completeness.json"] = encode({

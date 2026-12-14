@@ -70,8 +70,11 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads):
         prompt = f"{instructions}\n\nFor this request, perform only the feedback routing task below.\n{task}"
         return Agent(client=client, name=role, instructions=prompt), ReworkPlan
     from .operation_model import BusinessOperation, CanonicalSynthesis, SCOPE
+    from .workflow_narratives import NARRATIVE_INSTRUCTIONS, NARRATIVE_SCOPE, NarrativeOutput
 
     profile, prompt, tool_registry, _ = blueprint(role)
+    if role == "A3" and context.scope == NARRATIVE_SCOPE:
+        return Agent(client=client, name=role, instructions=NARRATIVE_INSTRUCTIONS), NarrativeOutput
     if role == "A3" and context.scope == SCOPE:
         entries = [row["id"] for item in context.static_hints for row in item.get("conditional_calls", [])]
         schema = CanonicalSynthesis

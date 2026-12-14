@@ -335,6 +335,7 @@ def batches(items, limit):
 
 async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_rate=None, allow_partial=False):
     from .operation_model import CanonicalSynthesis, SCOPE
+    from .workflow_narratives import NARRATIVE_INSTRUCTIONS, NARRATIVE_SCOPE, NarrativeOutput
 
     settings = direct_settings()
     assets = blueprint(agent_id)
@@ -354,7 +355,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
         while (item := pending.popleft() if pending else next(work, None)) is not None:
             batch_number, context = item
             canonical = agent_id == "A3" and context.scope == SCOPE
-            schema = CanonicalSynthesis if canonical else default_schema
+            narratives = agent_id == "A3" and context.scope == NARRATIVE_SCOPE
+            schema = CanonicalSynthesis if canonical else NarrativeOutput if narratives else default_schema
             payload = context.model_dump(mode="json")
             if sources is None:
                 for name in ("static_hints", "related_members"):
@@ -371,6 +373,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                     if agent_id == "A3":
                         inputs.append("business-module-authoring-v1")
                         inputs.append((BLUEPRINT / "golden/business-site-authoring.md").read_text(encoding="utf-8"))
+                if narratives:
+                    inputs.append(NARRATIVE_INSTRUCTIONS)
                 fingerprint = digest(encode(inputs))
                 key = f"{folder}/{agent_id}/{fingerprint}.json"
                 if store.exists(key):
@@ -427,7 +431,7 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             totals["input_tokens"] += result.input_tokens
             totals["output_tokens"] += result.output_tokens
             value = schema.model_validate(result.data).model_dump()
-            if canonical:
+            if canonical or narratives:
                 value = redact_record(value)
                 if cache:
                     store.put(key, encode(value))
@@ -1365,6 +1369,60 @@ def refine_calculations(discovery, preceding, feedback, cache, sources):
                                                     "rejected": rejected,
                                                     "reviewed_members": sorted(replacements),
                                                     "unresolved_review_members": sorted(review.keys() - replacements.keys())}}}
+
+
+def refine_workflow_narratives(preceding, baseline, feedback, cache, sources):
+    from .workflow_narratives import bind_narrative, narrative_contexts, prepare_narrative, unbind_narrative, validate_narrative
+
+    if AGENT_RUNTIME != "direct" or sources is None:
+        raise ValueError("Workflow narrative synthesis requires direct A3 and an original source snapshot.")
+    workflows = {row["id"]: row for row in baseline.get("functional_workflows", []) if row["graph"]}
+    if not workflows:
+        raise ValueError("A saved source-backed workflow draft is required before narrative synthesis.")
+    existing = {ident: note for ident, note in preceding.get("workflow_narratives", {}).items() if ident in workflows
+                and note["graph_sha256"] == digest(encode(workflows[ident]["graph"]))}
+    selected = {name.strip() for name in os.getenv("IBMI_WORKFLOW_REVIEW", "").split(",") if name.strip()}
+    if selected - {row["title"] for row in workflows.values()}:
+        raise ValueError("Select only workflow names from the current draft.")
+    parts = {name.strip() for name in os.getenv("IBMI_WORKFLOW_NARRATIVE_PARTS", "").split(",") if name.strip()}
+    if parts - {"trigger", "prerequisites", "stages", "outcomes", "transactions"} or parts and not selected:
+        raise ValueError("Select valid narrative sections and name the workflows to revise.")
+    contexts = list(narrative_contexts(baseline, feedback, selected, {}))
+    outputs, metrics, _ = asyncio.run(author_batches(contexts, cache, sources, allow_partial=True)) if contexts else (
+        [], {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cache_hits": 0}, None)
+    rejected = {}
+    allowed = {row["workflow"] for context in contexts for row in context.static_hints}
+
+    def retain(responses):
+        for output in responses:
+            for narrative in output.get("narratives", []):
+                ident = narrative["workflow"]
+                if ident not in allowed:
+                    continue
+                narrative = prepare_narrative(workflows[ident], narrative)
+                if parts and ident in existing:
+                    previous = unbind_narrative(workflows[ident], existing[ident])
+                    narrative = {**previous, **{part: narrative[part] for part in parts}}
+                if errors := validate_narrative(workflows[ident], narrative):
+                    rejected[ident] = errors
+                    continue
+                existing[ident] = bind_narrative(workflows[ident], narrative)
+                rejected.pop(ident, None)
+
+    retain(outputs)
+    repairs = (allowed - existing.keys()) | rejected.keys()
+    if repairs:
+        corrections = [f'{workflows[ident]["title"]}: {" ".join(rejected.get(ident, ["No narrative was returned."]))}'
+                       for ident in sorted(repairs)]
+        repair_contexts = narrative_contexts(baseline, feedback + "\nCorrect these validation findings:\n" + "\n".join(corrections),
+                                            {workflows[ident]["title"] for ident in repairs}, {})
+        corrected, usage, _ = asyncio.run(author_batches(repair_contexts, cache, sources, allow_partial=True))
+        add_metrics(metrics, usage)
+        retain(corrected)
+    return {**preceding, "workflow_narratives": existing,
+            "metrics": {**metrics, "agent": "A3", "runtime": DIRECT_RUNTIME,
+                         "workflow_narratives": {"accepted": len(existing), "expected": len(workflows),
+                                                "rejected": rejected, "pending": sorted(workflows.keys() - existing.keys())}}}
 
 
 def refine_operations(discovery, preceding, feedback, cache, sources, scope, prior=(), *, require_operations=True):

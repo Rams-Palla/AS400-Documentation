@@ -1,0 +1,32 @@
+{
+  "Enter request": {
+    "stages": ["operator|job.user|actor", "screen|request form", "required|register.*identifier|claim.*identifier", "insert|persist|queue", "commit", "process[(]|central.*process|downstream", "display|screen.*result"],
+    "outcomes": ["request.*claim|missing|required", "rollback|commit.*fail|insert.*fail"]
+  },
+  "CLMPROC processing": {
+    "stages": ["version", "audit", "receipt"],
+    "transactions": ["commit", "rollback|roll back", "SQLERROR", "receipt", "audit|version", "reject.{0,140}(?:receipt|CRECEIPT)|(?:receipt|CRECEIPT).{0,140}reject"],
+    "outcomes": ["NOREQUEST.{0,120}(?:roll back|rollback|rolled back)", "reject.{0,36}receipt|receipt.{0,36}reject"],
+    "forbidden": {"outcomes": ["any SQL error.{0,180}CREQ.{0,130}SQLERROR", "SQLERROR.{0,140}CREQ or claim.{0,130}SQLERROR", "business.{0,20}rejection.{0,700}NOREQUEST"]}
+  },
+  "Reconciliation checks": {
+    "trigger": ["independent", "unverified"],
+    "outcomes": ["currency", "total|sum"]
+  },
+  "CLMSUBMIT processing": {
+    "stages": ["asynchron|queue.*job|submit.*queue|queue.*run"],
+    "outcomes": ["submit|queued"]
+  },
+  "Open diary entry": {
+    "outcomes": ["NOTEXT", "SQLERROR", "diary|CDIARY"]
+  },
+  "Close diary entry": {
+    "outcomes": ["NODIARY", "SQLERROR", "closed|clos.*diary|CDIARY"]
+  },
+  "Issue payment": {
+    "stages": ["CPAY|payment.*issu", "PAIDAMT|paid amount|CFEAT", "ledger|CLEDGER", "outbound|COUTBOUND"],
+    "outcomes": ["NORESERVE", "ASSESSCAP", "IFLIMIT", "outbound|COUTBOUND"],
+    "transactions": ["caller|upstream|calling", "commit"],
+    "forbidden": {"stages": ["configured (?:per.payment )?limit"], "outcomes": ["configured (?:per.payment )?limit"]}
+  }
+}

@@ -188,7 +188,11 @@ def execute(store, task, agent=None):
             material = bool(selected and selected["section"] == "material-gaps")
             calculations = bool(selected and selected["section"] == "calculation-gaps")
             operations = bool(selected and selected["section"] == "operation-ownership")
-            if operations:
+            narratives = bool(selected and selected["section"] == "workflow-narratives")
+            if narratives:
+                from .agents import refine_workflow_narratives
+                result = refine_workflow_narratives(preceding, read_json(store, selected["assembly_key"]), feedback, cache, sources)
+            elif operations:
                 from .agents import refine_operations
                 result = refine_operations(discovery, preceding, feedback, cache, sources, project["name"], inputs)
             elif calculations:
@@ -202,7 +206,7 @@ def execute(store, task, agent=None):
             else:
                 result = run_agent("A3", discovery, inputs, feedback, cache, sources,
                                    section=selected["section"] if selected else None, application_scope=project["name"])
-            if selected and not (material or calculations or operations):
+            if selected and not (material or calculations or operations or narratives):
                 fresh_claims = result["claims"]
                 ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}
                 result["claims"] = [
@@ -215,7 +219,7 @@ def execute(store, task, agent=None):
                                               for edge in result.get("source_edges", [])]
                 elif "source_edges" in preceding:
                     result["source_edges"] = preceding["source_edges"]
-                for retained in ("canonical_operations", "calculation_documentation", "calculation_gaps"):
+                for retained in ("canonical_operations", "calculation_documentation", "calculation_gaps", "workflow_narratives"):
                     if retained in preceding:
                         result[retained] = preceding[retained]
         else:
@@ -234,7 +238,7 @@ def execute(store, task, agent=None):
         evidence = get_input(store, run, "evidence")
         selected = run.get("documentation_rework", {})
         previous = None
-        if sources is not None and selected.get("section") in {"material-gaps", "calculation-gaps", "operation-ownership"} and selected.get("preservation_key"):
+        if sources is not None and selected.get("section") in {"material-gaps", "calculation-gaps", "operation-ownership", "workflow-narratives"} and selected.get("preservation_key"):
             from .semantic_recovery import carry_previous
             previous = read_json(store, selected["preservation_key"])
             restored, recovery = carry_previous(author["claims"], previous, sources)
@@ -446,13 +450,17 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
                 from .agents import TITLES
                 previous = run["artifacts"].get("documentation")
                 if (target != "documentation" or not previous
-                        or section not in {*TITLES, "material-gaps", "calculation-gaps", "operation-ownership"}
+                        or section not in {*TITLES, "material-gaps", "calculation-gaps", "operation-ownership", "workflow-narratives"}
                         or section in {"traceability", "quality"}):
                     raise Conflict("Select an authored section and rerun from documentation after a draft exists.")
                 retained_key = run.get("documentation_rework", {}).get("preservation_key")
                 run["documentation_rework"] = {"section": section, "key": previous["key"],
                                                "review_key": run["artifacts"].get("evidence", {}).get("key")}
-                if section in {"calculation-gaps", "operation-ownership"} and retained_key:
+                if section == "workflow-narratives":
+                    if not (draft := run["artifacts"].get("assembly")):
+                        raise Conflict("Workflow narratives require a previously assembled draft.")
+                    run["documentation_rework"]["assembly_key"] = draft["key"]
+                if section in {"calculation-gaps", "operation-ownership", "workflow-narratives"} and retained_key:
                     run["documentation_rework"]["preservation_key"] = retained_key
                 if section == "material-gaps":
                     run["validation_profile"] = "pragmatic-strict"

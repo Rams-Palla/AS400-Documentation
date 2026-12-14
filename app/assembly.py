@@ -376,8 +376,13 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     model = doc["developer_maintenance"] = developer_index(doc, original)
     if original is not None and doc.get("canonical_operations"):
         from .functional_workflows import build_workflows
+        from .workflow_prerequisites import project_preconditions
 
         doc["functional_workflows"] = build_workflows(doc, original, discovery)
+        doc["workflow_narratives"] = {row["id"]: note for row in doc["functional_workflows"]
+                                       if (note := author.get("workflow_narratives", {}).get(row["id"]))
+                                       and note["graph_sha256"] == digest(encode(row["graph"]))}
+        doc["workflow_prerequisites"] = project_preconditions(doc["functional_workflows"], original)
     focus = defaultdict(set)
     for site in model["troubleshooting"]:
         for ident in [*site["rules"], *site["programs"]]:
@@ -814,6 +819,10 @@ def package(doc, snapshot=None):
                           "file_reference_coverage", "authorized_source_browsing", "applicable_contracts_assessed",
                           "diagram_navigation"}
         release_blockers = sorted(name for name in blocking_names if gates.get(name, {}).get("status") == "FAIL")
+        if (raw := assets.get("workflow-prerequisite-validation.json")) and doc.get("workflow_narratives"):
+            prerequisite_check = json.loads(raw)
+            if prerequisite_check["status"] == "FAIL":
+                release_blockers.append("workflow_prerequisite_consistency")
         if doc.get("rules") and not complete_paths and "critical_rule_maintenance_journeys" not in release_blockers:
             release_blockers.append("No complete rule-to-source maintenance path")
         release_report = {"readiness": "Not Ready" if release_blockers else "Maintenance Draft - Structurally Complete",
