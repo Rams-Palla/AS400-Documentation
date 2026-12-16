@@ -11,6 +11,7 @@ from .config import ROOT
 from .direct import InvocationResult
 from .rework import ReworkInput, ReworkPlan
 from .telemetry import record
+from .run_log import model_response
 
 
 class InvalidModelOutput(RuntimeError):
@@ -158,9 +159,9 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
                 prompt += " Group repeated operations and related fields. Describe each distinct dependency once."
         try:
             async with asyncio.timeout(140):
-                response = await agent.run(prompt, options={
+                response = await model_response(agent, prompt, {
                     "response_format": schema, "store": False, "truncation": "disabled",
-                })
+                }, role, model, attempt)
             usage = response.usage_details or {}
             input_tokens += usage.get("input_token_count") or 0
             output_tokens += usage.get("output_token_count") or 0

@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import run_log
 from .config import MODE, credential, required
 
 ROLES = ("A1", "A2", "A3")
@@ -87,9 +88,14 @@ class DirectAgent:
 
                 auth = get_access_token
             transport = {}
-            if self.request_hooks is not None:
+            hooks = self.request_hooks
+            if run_log.active():
+                hooks = {key: list(values) for key, values in (hooks or {}).items()}
+                hooks.setdefault("request", []).append(run_log.request_hook)
+                hooks.setdefault("response", []).append(run_log.response_hook)
+            if hooks is not None:
                 transport["http_client"] = await resources.enter_async_context(
-                    DefaultAsyncHttpxClient(event_hooks=self.request_hooks))
+                    DefaultAsyncHttpxClient(event_hooks=hooks))
             client = await resources.enter_async_context(AsyncOpenAI(
                 base_url=self.endpoint, api_key=auth, max_retries=2, timeout=120, **transport))
             self.client = OpenAIChatClient(model=self.model, async_client=client)

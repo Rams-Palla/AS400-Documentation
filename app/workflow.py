@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from . import run_log
 from .agents import local_review, run_agent
 from .assembly import assemble, package
 from .config import AGENT_RUNTIME, MODE
@@ -139,10 +140,16 @@ def get_input(store, run, phase):
 
 
 def execute(store, task, agent=None):
+    with run_log.scope(store, task, agent), run_log.span("step"):
+        return _execute(store, task, agent)
+
+
+def _execute(store, task, agent):
     phase = task["phase"]
     base = phase_key(task)
     output_key = base + (f"/{agent}.json" if agent else "/result.json")
     if store.exists(output_key):
+        run_log.emit("checkpoint_reused")
         stored = read_json(store, output_key)
         stored.pop("result", None)
         return stored
@@ -165,9 +172,12 @@ def execute(store, task, agent=None):
     bundle = None
     if phase == "ingestion":
         contents = unpack(store.read(run["source"]["key"]))
+        run_log.emit("ingestion", files=len(contents), expanded_bytes=sum(map(len, contents.values())))
         result = {"source": run["source"], "validated_files": len(contents)}
     elif phase == "discovery":
         result = discover(store.read(run["source"]["key"]))
+        run_log.emit("discovery", files=len(result["inventory"]), facts=len(result["facts"]),
+                     relationships=len(result["edges"]), gaps=len(result["gaps"]), types=result["counts"])
         record("discovery.files", len(result["inventory"]))
     elif phase == "analysis" and agent:
         result = run_agent(agent, discovery, [], feedback, cache, sources)
@@ -263,6 +273,8 @@ def execute(store, task, agent=None):
         bundle = base + "/documentation.zip"
         store.put(bundle, rendered)
         quality = result["quality"]
+        run_log.emit("validation", coverage_percent=quality["coverage_percent"],
+                     verified_citations_percent=quality["verified_citations_percent"])
         record("documentation.coverage", quality["coverage_percent"], unit="%")
         record("documentation.traceability", quality["verified_citations_percent"], unit="%")
         record("documentation.retention", quality["quality_score"], unit="%")
@@ -279,6 +291,10 @@ def execute(store, task, agent=None):
                   "approved_at": approval["time"], "published_at": timestamp(), "quality": run["quality"]}
     else:
         raise ValueError("Unknown workflow phase.")
+    if runtime and (agent or phase == "documentation"):
+        run_log.emit("agent_metrics", agent=agent or "A3", **{
+            key: runtime[key] for key in ("cache_hits", "split_batches", "failed_invocations", "unresolved_batches")
+            if key in runtime})
     data_key = base + (f"/{agent}-data.json" if agent else "/artifact.json")
     store.put(data_key, encode(result))
     output = {"key": data_key, "bundle": bundle, "runtime": runtime, "quality": quality,
@@ -368,7 +384,9 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
         if run["status"] in {"running", "dispatch_failed"}:
             raise Conflict("Wait for the current phase or cancel the run before rework.")
         check_run_runtime(run)
-        phase, automatic = recommend(feedback, PHASES[:min(run["phase"] + 1, len(PHASES) - 1)])
+        task = dict(project_id=project_id, run_id=run_id, phase="feedback", revision=expected_revision, attempt=1)
+        with run_log.scope(store, task, "A3"):
+            phase, automatic = recommend(feedback, PHASES[:min(run["phase"] + 1, len(PHASES) - 1)])
         route.update(automatic)
 
     def change(p):
@@ -513,14 +531,21 @@ def local_tick(store, project_id=None):
         task = start_step(store, project["id"], run["id"])
         if not task:
             continue
+        started = time.monotonic()
+        failure = {}
         try:
             if task["phase"] == "analysis":
                 with ThreadPoolExecutor(max_workers=2) as agents:
                     for future in [agents.submit(execute, store, task, agent) for agent in ("A1", "A2")]:
                         future.result()
             output = execute(store, task)
-            commit(store, task, output=output)
+            status = commit(store, task, output=output)
         except Exception as exc:
-            status = commit(store, task, error=error_code(exc))
-            if status == "queued":
-                time.sleep(min(2 ** task["attempt"] / 4, 2))
+            error = error_code(exc)
+            failure = {"error_type": error["type"]}
+            status = commit(store, task, error=error)
+        with run_log.scope(store, task):
+            run_log.emit("checkpoint", status=status, runtime=run.get("agent_runtime"),
+                         duration_ms=round((time.monotonic() - started) * 1000), **failure)
+        if failure and status == "queued":
+            time.sleep(min(2 ** task["attempt"] / 4, 2))

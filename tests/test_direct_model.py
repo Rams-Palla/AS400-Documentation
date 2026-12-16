@@ -217,11 +217,19 @@ def test_evidence_phase_uses_no_model_calls(model_wire, monkeypatch, tmp_path, c
     assert cli.main(["run", str(archive)]) == 0
     state = json.loads(capsys.readouterr().out)
     assert state["status"] == "awaiting_review"
+    logs = store.root / "logs" / state["run_id"]
+    summary = json.loads((logs / "run_summary.json").read_text())
+    assert summary["totals"]["api_requests"] == len(model_wire)
+    assert summary["totals"]["total_tokens"] == 51 * len(model_wire)
+    assert set(summary["agents"]) == {"A1", "A2", "A3"}
+    assert "fixture-access-token" not in (logs / "application.log").read_text()
     before = list(model_wire)
     assert cli.main(["rerun", state["project"], "--phase", "evidence"]) == 0
     rerun = json.loads(capsys.readouterr().out)
     assert rerun["artifacts"]["evidence"]["runtime"]["requests"] == 0
     assert model_wire == before
+    resumed = json.loads((logs / "run_summary.json").read_text())
+    assert resumed["totals"] == summary["totals"]
 
 
 def test_interactive_review_revises_only_selected_section_and_publishes(model_wire, monkeypatch, tmp_path, capsys):
