@@ -1,9 +1,10 @@
 from copy import deepcopy
 from pathlib import PurePosixPath
 
-from app.business_rule_evidence import qualify_decisions
+from app.business_rule_evidence import FlowEvidence, branch_errors, default_arm, qualify_decisions
 from app.business_rules import build_catalog, classify, reconcile, validate_catalog
 from app.functional_workflows import SourceFlow, source_statements
+from app.rule_correlations import keyed_iteration
 
 
 def build_example():
@@ -88,6 +89,78 @@ def test_exact_local_result_never_substitutes_an_unverified_outcome():
     assert confirmed["outcome"] == "Assigns result HOLD. Returns from this program."
     assert unsupported["outcome"] == "not evidenced"
     assert unsupported["outcome_reason"]
+
+
+def test_repeated_sql_condition_cannot_borrow_another_branch_effect():
+    path = "SHIPPROG.SQLRPGLE"
+    lines = ["**free", "dou *inlr;", "exec sql insert into STOCKJOB values (:crate);",
+             "if sqlcode<>0; message='write rejected'; exec sql rollback; iter; endif;",
+             "exec sql commit;", "if sqlcode<>0; message='commit rejected'; exec sql rollback; iter; endif;",
+             "enddo;", "return;"]
+    graph = SourceFlow("shipping", path, None, [], {}).build(source_statements(lines, "RPGLE"))
+    workflow = {"id": "shipping", "path": path, "graph": graph}
+    refs = [{"path": path, "member": "shipping.html", "first": "source.html#L2", "start": 2, "end": 8,
+             "findings": ["warehouse"], "role": "direct"}]
+    url = lambda p, n: f"source.html#L{n}"
+    decisions = [{"id": operation, "condition": f"sqlcode<>0 after {operation}",
+                  "action": f"message='{message}'; exec sql rollback; iter",
+                  "outcome": None, "findings": ["warehouse"], "evidence": []}
+                 for operation, message in (("INSERT", "write rejected"), ("COMMIT", "commit rejected"))]
+    first, second = qualify_decisions("shipping", decisions, [{"id": "warehouse", "text": ""}], refs,
+                                     [workflow], {path: dict(enumerate(lines, 1))}, url)
+    proof = {"shipping": FlowEvidence(workflow)}
+    assert "write rejected" in first["outcome"] and "commit rejected" not in first["outcome"]
+    assert "commit rejected" in second["outcome"] and "write rejected" not in second["outcome"]
+    assert not branch_errors(second, proof, url)
+    wrong_origin = {**second, "sql_origin": first["sql_origin"]}
+    assert branch_errors(wrong_origin, proof, url)
+    second["branch_paths"][0]["effects"] = first["branch_paths"][0]["effects"]
+    assert branch_errors(second, proof, url)
+
+
+def test_default_selector_requires_the_complete_source_bound_value_set():
+    path = "BINROUTE.SQLRPGLE"
+    lines = ["**free", "exec sql select ZONE into :slot from PALLETS;", "select;",
+             "when slot='A1'; destination=forwardSlot;", "when slot='B2'; destination=returnSlot;",
+             "other; result='MANUAL'; return;", "endsl;", "return;"]
+    graph = SourceFlow("warehouse-route", path, None, [], {6: [("result", "MANUAL")]}).build(
+        source_statements(lines, "RPGLE"))
+    flow = FlowEvidence({"id": "warehouse-route", "path": path, "graph": graph})
+    marker = next(n for n in flow.nodes.values() if (n["statement"] or "").casefold() == "other")
+    assert [n["statement"] for n in default_arm(flow, marker, "ZONE not in ('A1','B2')")] == [
+        "other", "result='MANUAL'", "return"]
+    assert not default_arm(flow, marker, "ZONE not in ('A1')")
+    assert not default_arm(flow, marker, "UNRELATED not in ('A1','B2')")
+
+
+def test_keyed_iteration_requires_linked_declaration_and_repeated_read():
+    p, lf = "warehouse/COUNT.RPGLE", "warehouse/SLOTVIEW.LF"
+    lines = ["**free", "dcl-f SLOTVIEW keyed usage(*input);", "setll ('Q') SLOTVIEW;",
+             "reade ('Q') SLOTVIEW;", "dow not %eof(SLOTVIEW);", "write TALLY;",
+             "reade ('Q') SLOTVIEW;", "enddo;", "return;"]
+    sources = {p: dict(enumerate(lines, 1)), lf: {1: "     A          K BINCLASS"}}
+    graph = SourceFlow("inventory", p, None, [], {}).build(source_statements(lines, "RPGLE"))
+    proof = keyed_iteration(FlowEvidence({"id": "inventory", "graph": graph}), p, lf, sources)
+    assert proof["keys"] == ["BINCLASS"]
+    assert proof["output"] == ["write TALLY"]
+    assert not keyed_iteration(FlowEvidence({"id": "inventory", "graph": graph}), p, "warehouse/WRONG.LF", sources)
+
+
+def test_sql_else_if_keeps_the_lookup_whose_status_it_tests():
+    from app.business_rule_sql import context
+
+    path = "LOADING.SQLRPGLE"
+    lines = ["**free", "exec sql select GATE into :g from DOCKS;",
+             "if sqlcode<>0; status='STOP'; return; endif;",
+             "exec sql select CRATE into :c from STOCKBINS;",
+             "if sqlcode=100; status='EMPTY'; return;",
+             "elseif sqlcode<>0; status='STOP'; return; endif;", "return;"]
+    graph = SourceFlow("loading", path, None, [], {3: [("status", "STOP")], 5: [("status", "EMPTY")],
+                                                 6: [("status", "STOP")]}).build(source_statements(lines, "RPGLE"))
+    flow = FlowEvidence({"id": "loading", "graph": graph})
+    guards = {n["source"]["line"]: n for n in flow.nodes.values() if n.get("condition")}
+    assert {line: context(flow, guard)["targets"] for line, guard in guards.items()} == {
+        3: ["DOCKS"], 5: ["STOCKBINS"], 6: ["STOCKBINS"]}
 
 
 def test_catalog_validation_rejects_unsupported_links_and_rendered_rules():

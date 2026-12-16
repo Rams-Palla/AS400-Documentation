@@ -17,7 +17,21 @@
   {
     "example": "Payment issuance effects",
     "member": "CLMPAYI.SQLRPGLE",
-    "expected": ["issued|issuance", "status|PAYSTAT", "ledger", "outbound"]
+    "expected": ["issued|issuance", "status|PAYSTAT", "ledger", "outbound"],
+    "consolidate_pairs": [
+      ["rule-23cd1fa9a5608a2343561a58", "rule-fde10cadc79e0bde63650cc1"],
+      ["rule-07a9b10f05a5372f4d3492f1", "rule-127d1b66c0c20d32d13fd8ed"]
+    ],
+    "sql_diagnostics": [
+      {"statement": 14, "guard": 15, "results": ["SQLERROR"]},
+      {"statement": 16, "guard": 17, "results": ["NOPAY"]},
+      {"statement": 16, "guard": 18, "results": ["SQLERROR"]},
+      {"statement": 20, "guard": 22, "results": ["SQLERROR"]},
+      {"statement": 26, "guard": 27, "results": ["SQLERROR"]},
+      {"statement": 28, "guard": 29, "results": ["SQLERROR"]},
+      {"statement": 30, "guard": 31, "results": ["SQLERROR"]},
+      {"statement": 33, "guard": 34, "results": ["SQLERROR"]}
+    ]
   },
   {
     "example": "Authorization and conditional approval",
@@ -37,9 +51,24 @@
     "expected": ["close", "reopen", "pending", "open diary"]
   },
   {
+    "example": "Keyed selection and EOF-controlled output",
+    "member": "CLMDIAR.RPGLE",
+    "expected": ["DIARSTAT", "SETLL", "READE", "EOF", "write DETAIL"],
+    "keyed_rule": "rule-29e7cdd03868971e11becd92"
+  },
+  {
     "example": "Recovery capacity and resulting writes",
     "member": "CLMREC.SQLRPGLE",
     "expected": ["recovered\\s*\\+\\s*amt\\s*>\\s*paid", "RECOVCAP", "update.{0,50}CFEAT", "insert into.{0,20}CLEDGER"],
     "structured_rules": ["Guard: Recovery capacity check", "Action: Persist recovery and ledger entry"]
+  },
+  {
+    "example": "Request-entry SQL branches retain separate effects",
+    "member": "CLMENTRY.SQLRPGLE",
+    "expected": ["Queue insert failed", "Queue commit failed", "rollback", "continues the enclosing loop"],
+    "branch_effects": [
+      {"condition": "after\\s+INSERT", "action": "Queue insert failed", "required": ["Queue insert failed", "ROLLBACK", "continues the enclosing loop"], "forbidden": ["Queue commit failed"]},
+      {"condition": "after\\s+COMMIT", "action": "Queue commit failed", "required": ["Queue commit failed", "ROLLBACK", "continues the enclosing loop"], "forbidden": ["Queue insert failed"]}
+    ]
   }
 ]

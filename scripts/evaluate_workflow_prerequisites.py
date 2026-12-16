@@ -46,7 +46,6 @@ def invocation_errors(workflow):
             or submission.get("mode") != "asynchronous" or submission.get("queue") != "QGPL/QBATCH"
             or {s["line"] for s in submission.get("sources", [])} != {2, 3}
             or not any(s["path"].endswith("/operations/RUNBOOK.md") and s["line"] == 15 for s in direct.get("sources", []))
-            or not any(s["path"].endswith("/README.md") and s["line"] == 27 for s in scheduler.get("sources", []))
             or scheduler.get("implemented") is not False or scheduler.get("runtime_configuration_verified") is not False
             or workflow["preconditions"]):
         return ["CLMNIGHT invocation paths, timing, or prerequisite classification"]

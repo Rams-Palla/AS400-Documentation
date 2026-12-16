@@ -77,15 +77,10 @@ def authorization(by_action, caller, authorizer, link):
     nodes = source_nodes(authorizer)
     queries = list(lookups(nodes))
     checks = result_checks(nodes)
-    outcomes = {c["result"]: c for c in checks}
-    if not {"NOUSER", "INACTIVE", "SQLERROR", "FINAUTH", "APPROVAL"} <= outcomes.keys():
+    pairs = [(a, b) for i, a in enumerate(queries) for b in queries[i + 1:] if a[1:] == b[1:]]
+    if len(pairs) != 1:
         return None
-    active, finance = guard_flag(outcomes["INACTIVE"]), guard_flag(outcomes["FINAUTH"])
-    if not active or not finance:
-        return None
-    users = [q for q in queries if {active[0], finance[0]} <= q[1].keys()]
-    if len(users) != 2 or users[0][1:] != users[1][1:]:
-        return None
+    users = pairs[0]
     user_hosts, user_table = users[0][1:]
     request = next((q for q in queries if q[0]["source"]["line"] < users[0][0]["source"]["line"]), None)
     if not request:
@@ -104,6 +99,13 @@ def authorization(by_action, caller, authorizer, link):
     if len(limits) != 1:
         return None
     limit, guard = limits[0]
+    flags = [(c, flag) for c in checks if (flag := guard_flag(c)) and flag[0] in user_hosts
+             and users[0][0]["source"]["line"] < c["source"]["line"] < limit["source"]["line"]]
+    if len(flags) != 2:
+        return None
+    (active_check, active), (finance_check, finance) = flags
+    approval_checks = [c for c in checks if c["source"]["line"] > limit["source"]["line"]]
+    lookup_checks = [c for c in checks if c["source"]["line"] < active_check["source"]["line"]]
     amount, ceiling = (value.upper() for value in guard.groups())
     if amount not in request_hosts or ceiling not in user_hosts:
         return None
@@ -121,40 +123,45 @@ def authorization(by_action, caller, authorizer, link):
     details = {
         "financial_actions": financial_actions,
         "additional_approval_actions": approval_actions,
+        "account_flag": f"{user_hosts[active[0]]}={active[1]}",
         "financial_flag": financial_flag, "required_flag": required_flag, "limit_column": limit_column,
         "financial_condition": policy["condition"], "amount_condition": limit["condition"], "rejections": checks,
         "text": (f"The routine reads {', '.join(request_hosts.values())} from {request_table}, then "
                  f"{', '.join(user_hosts.values())} for the actor from {user_table}. "
-                 f"A missing actor returns NOUSER, an inactive actor returns INACTIVE and "
-                 f"a request or actor SQL retrieval error returns SQLERROR. Actions {', '.join(financial_actions)} "
-                 f"require {required_flag} or return FINAUTH. For {', '.join(approval_actions)}, when the "
-                 f"absolute request amount exceeds the actor's {limit_column}, the approver must be distinct from the actor, nonblank, active, "
-                 f"financially authorized and have a sufficient limit. Failure returns APPROVAL."),
+                 f"Lookup guards return {', '.join(dict.fromkeys(c['result'] for c in lookup_checks))}. "
+                 f"The first account flag guard returns {active_check['result']}. Actions {', '.join(financial_actions)} "
+                 f"require {required_flag} or return {finance_check['result']}. For {', '.join(approval_actions)}, when the "
+                 f"absolute request amount exceeds the actor's {limit_column}, the additional guards are "
+                 + "; ".join(f"{check['condition']} returns {check['result']}" for check in approval_checks) + "."),
         "sources": refs([n for n in nodes if read_request["source"]["line"] <= n["source"]["line"] <=
                          max(c["source"]["end"] for c in checks)]),
     }
     return details, call
 
 
-def claim_controls(caller, call, dispatches):
+def record_controls(caller, call, dispatches, selector):
     nodes = source_nodes(caller)
     before_dispatch = [n for n in nodes if call["source"]["line"] < n["source"]["line"] < min(dispatches)]
     queries = list(lookups(before_dispatch))
     if len(queries) != 1:
         return None
-    lookup = queries[0][0]
+    lookup, fields, table = queries[0]
     gates = [n for n in before_dispatch if n.get("condition") and n["source"]["line"] < lookup["source"]["line"]]
     checks = result_checks(before_dispatch)
-    states = [c for c in checks if c["result"] in {"NOTOPEN", "NOTCLOSED"}]
-    if len(gates) != 1 or len(states) != 2 or not {"NOCLAIM", "VERSION", "SQLERROR"}.issubset(
-            {c["result"] for c in checks}):
+    states = [c for c in checks if state_literal(boolean_shape(c["condition"]), selector)
+              and set(tokens(c["condition"])).intersection(fields)]
+    absence = [c for c in checks if tokens(c["condition"]) == ("SQLCODE", "=", "100")]
+    mismatch = [c for c in checks if len(parts := tokens(c["condition"])) == 3 and parts[1] == "<>"
+                and sum(p in fields for p in (parts[0], parts[2])) == 1 and not parts[2].startswith("'")]
+    if len(gates) != 1 or not states or len(absence) != 1 or len(mismatch) != 1:
         return None
     gate = gates[0]
     return {"condition": gate["condition"], "checks": checks, "states": states,
             "sources": refs(before_dispatch),
-            "text": ("After authorization, the caller checks that the claim exists and that the request's expected version "
-                     "matches the stored version. A missing claim returns NOCLAIM, a version mismatch returns VERSION "
-                     "and a lookup error returns SQLERROR. The selected action determines the required claim state.")}
+            "absence": absence[0]["result"], "mismatch": mismatch[0]["result"],
+            "text": (f"After validation, the caller reads {', '.join(fields.values())} from {table}. "
+                     f"A missing record returns {absence[0]['result']}. The comparison {mismatch[0]['condition']} "
+                     f"returns {mismatch[0]['result']}. The selected action determines the applicable state guard.")}
 
 
 def project_preconditions(workflows, snapshot):
@@ -187,7 +194,7 @@ def project_preconditions(workflows, snapshot):
         if not auth:
             continue
         policy, call = auth
-        claim = claim_controls(caller, call, [d["line"] for _, _, d in actions.values()])
+        claim = record_controls(caller, call, [d["line"] for _, _, d in actions.values()], selector)
         if claim:
             skips = [action[1].strip("'") for action in actions
                      if possible(boolean_shape(claim["condition"]), action) == {False}]
@@ -199,28 +206,32 @@ def project_preconditions(workflows, snapshot):
             definitions[authorizer["id"]].append({"id": auth_id, **policy})
         nodes = source_nodes(caller)
         requests = [query for query in lookups(nodes) if query[0]["source"]["line"] < line][-1:]
-        date = [n for n in nodes if requests and requests[-1][0]["source"]["line"] < n["source"]["line"] < line
-                and ("%DATE(" in n["statement"].upper() or n["type"] == "failure"
-                     or "BADDATE" in n["statement"].upper())]
+        date_nodes = [n for n in nodes if requests and requests[-1][0]["source"]["line"] < n["source"]["line"] < line]
+        dates = [n for n in date_nodes if "%DATE(" in n["statement"].upper()]
+        date = [n for n in date_nodes if dates and n["source"]["line"] >= dates[0]["source"]["line"]]
+        dispatch_line = min(d["line"] for _, _, d in actions.values())
+        dispatch_guard = [n for n in nodes if line < n["source"]["line"] < dispatch_line
+                          and tokens(n.get("condition") or "") == tokens(link["condition"])]
         sequence = f"When {link['condition']}, {member(source)} calls {member(target)} before dispatch."
         if requests and date:
             sequence = (f"The caller retrieves the request context from {requests[-1][2]} "
                         "and parses and validates its event date. " + sequence)
         definitions[caller["id"]].append({"id": caller_id, "text": sequence + (
-            " " + claim["text"] + " The caller dispatches the handler only if the result remains OK." if claim else ""),
-            "sources": refs([q[0] for q in requests] + date + [call]) + (claim["sources"] if claim else []),
-            "authorization": f'{authorizer["id"]}.html#{auth_id}', "claim_control": claim})
+            " " + claim["text"] if claim else "") + (
+            f" Dispatch is gated by {dispatch_guard[-1]['condition']}." if dispatch_guard else ""),
+            "sources": refs([q[0] for q in requests] + date + [call] + dispatch_guard) + (claim["sources"] if claim else []),
+            "authorization": f'{authorizer["id"]}.html#{auth_id}', "record_control": claim, "claim_control": claim})
         for action, (workflow, _, dispatch) in actions.items():
             code = action[1].strip("'")
             finance = code in policy["financial_actions"]
             approval = code in policy["additional_approval_actions"]
             authorization_text = (
                 f"{member(source)} calls {member(target)} when {link['condition']} before dispatching {code}. "
-                f"The actor must exist and be active. "
+                f"The account lookup and flag check apply. The required flag is {policy['account_flag']}. "
                 + (f"This financial action requires {policy['required_flag']}. " if finance else
                    f"This action is outside the financial action set, so {policy['financial_flag']} is read without a financial authorization requirement. ")
-                + (f"The amount-limit and independent-approver check applies when the absolute request amount exceeds the actor's {policy['limit_column']}."
-                   if approval else "The amount-limit and independent-approver check applies only to "
+                + (f"The additional amount-limit and lookup checks apply when the absolute request amount exceeds the actor's {policy['limit_column']}."
+                   if approval else "The additional amount-limit and lookup checks apply only to "
                    + ", ".join(policy["additional_approval_actions"]) + f", so {code} skips it."))
             call_ref = {"path": source, "line": line}
             base = {"owner": "caller", "steps": [], "caller_sources": [call_ref], "action": code,
@@ -233,19 +244,19 @@ def project_preconditions(workflows, snapshot):
                 applies = True in possible(boolean_shape(claim["condition"]), action)
                 if not applies:
                     state, result, literal = None, None, None
-                    explanation = f"{member(source)} skips its shared claim existence, expected-version and state checks for {code}."
+                    explanation = f"{member(source)} skips its shared record existence, comparison and state checks for {code}."
                 else:
                     candidates = [c for c in claim["states"] if True in possible(boolean_shape(c["condition"]), action)]
                     if len(candidates) != 1:
                         continue
                     result = candidates[0]["result"]
-                    state = result.removeprefix("NOT").lower()
                     literals = state_literal(boolean_shape(candidates[0]["condition"]), action[0])
                     if len(literals) != 1:
                         continue
                     literal = literals[0].strip("'")
-                    explanation = (f"Before dispatching {code}, {member(source)} requires an existing claim (NOCLAIM), "
-                                   f"a matching expected version (VERSION) and a {state} claim ({result}).")
+                    state = result[3:].lower() if re.fullmatch(r"NOT[A-Z]+", result) else literal
+                    explanation = (f"Before dispatching {code}, {member(source)} requires an existing record ({claim['absence']}), "
+                                   f"a matching comparison value ({claim['mismatch']}), and state {literal} ({result}).")
                 rows.append({**base, "id": workflow["id"] + "_caller_claim", "kind": "claim",
                              "text": explanation, "applies": applies, "existence_required": applies,
                              "version_match_required": applies, "required_state": state, "state_result": result,
@@ -257,6 +268,7 @@ def project_preconditions(workflows, snapshot):
 
 
 SUBMISSION = re.compile(r"\bSBMJOB\s+CMD\((CALL\s+PGM\([\w/$#@]+\))\).*\bJOBQ\(([\w/$#@]+)\)", re.I)
+SCHEDULE_COMMAND = re.compile(r"^\s*(?:ADDJOBSCDE|CHGJOBSCDE)\b", re.I)
 
 
 def invocation_context(shared, snapshot):
@@ -275,21 +287,20 @@ def invocation_context(shared, snapshot):
                 prefix = PurePosixPath(target["path"]).parts[0]
                 docs = [(path, i, line) for path, lines in notes if PurePosixPath(path).parts[0] == prefix
                         for i, line in enumerate(lines, 1)]
-                direct_notes = [{"path": path, "line": i} for path, i, line in docs
-                                if direct.casefold() in line.casefold() and re.search(r"\bsynchronous(?:ly)?\b", line, re.I)]
-                scheduler_notes = [{"path": path, "line": i} for path, i, line in docs
-                                   if re.search(r"\bno\s+production\s+scheduler\b[^.]*\bimplemented\b", line, re.I)]
-                if not direct_notes or not scheduler_notes:
-                    continue
+                direct_notes = [{"path": path, "line": i} for path, i, line in docs if direct.casefold() in line.casefold()]
+                scheduler_notes = [ref for w in shared.values() for n in source_nodes(w)
+                                   if SCHEDULE_COMMAND.search(n["statement"] or "") and
+                                   direct.casefold() in n["statement"].casefold() for ref in refs([n])]
                 wrapper = member(submitter["path"])
                 results[target["id"]] = {
-                    "direct": {"mode": "synchronous", "command": direct, "sources": direct_notes},
+                    "direct": {"mode": "synchronous", "command": direct, "sources": direct_notes or refs([node])},
                     "submission": {"mode": "asynchronous", "workflow": submitter["id"], "queue": queue,
                                    "sources": refs([node])},
-                    "scheduler": {"implemented": False, "runtime_configuration_verified": False,
+                    "scheduler": {"implemented": bool(scheduler_notes), "runtime_configuration_verified": False,
                                   "sources": scheduler_notes},
                     "text": (f"Run {direct} directly for synchronous execution, or use {wrapper} to submit it "
-                             f"asynchronously to {queue}. The source supplies no production scheduler. The automated "
+                             f"asynchronously to {queue}. " + ("A job schedule command is present. " if scheduler_notes else
+                             "No job schedule command was found in the ingested workflows. ") + "The automated "
                              f"schedule and runtime initiation configuration are unverified."),
                 }
     return results

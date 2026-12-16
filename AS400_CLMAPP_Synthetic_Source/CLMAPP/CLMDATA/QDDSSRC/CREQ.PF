@@ -1,0 +1,14 @@
+     A                                      UNIQUE
+     A          R CREQR
+     A            REQID         12A
+     A            ACTION         2A
+     A            CLAIMID       12A
+     A            POLICYID      12A
+     A            ACTOR          8A
+     A            EVENTDATE      8A
+     A            EXPVER         5P 0
+     A            AMOUNT        13P 2
+     A            PAYID         12A
+     A            APPROVER       8A
+     A            NOTE          30A
+     A          K REQID

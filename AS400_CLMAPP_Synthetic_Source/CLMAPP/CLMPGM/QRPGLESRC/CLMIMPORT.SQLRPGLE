@@ -1,0 +1,38 @@
+**free
+ctl-opt dftactgrp(*no) actgrp(*caller) option(*srcstmt);
+dcl-pi *n; end-pi;
+dcl-pr Validate extpgm('CLMVALID');
+  inputRecord char(120) const; result char(16);
+end-pr;
+dcl-s seq packed(7:0); dcl-s raw char(120); dcl-s rc char(16); dcl-s stat char(1);
+dcl-s rid char(12); dcl-s act char(2); dcl-s cid char(12); dcl-s pid char(12);
+dcl-s who char(8); dcl-s dt char(8); dcl-s ver packed(5:0); dcl-s amt packed(13:2);
+dcl-s pay char(12); dcl-s ap char(8); dcl-s txt char(30); dcl-s n int(10);
+dou *inlr;
+ exec sql select SEQNO,RAWREC into :seq,:raw from CINBOUND where IMPSTAT='N'
+  order by SEQNO fetch first 1 row only;
+ if sqlcode=100; leave; endif;
+ if sqlcode<>0; exec sql rollback; return; endif;
+ Validate(raw:rc);
+ if rc='OK';
+  rid=%subst(raw:1:12); act=%subst(raw:13:2); cid=%subst(raw:15:12);
+  pid=%subst(raw:27:12); who=%subst(raw:39:8); dt=%subst(raw:47:8);
+  ver=%dec(%subst(raw:55:5):5:0); amt=%dec(%subst(raw:61:10):10:0)/100;
+  if %subst(raw:60:1)='-'; amt=-amt; endif;
+  pay=%subst(raw:71:12); ap=%subst(raw:83:8); txt=%subst(raw:91:30);
+  exec sql select count(*) into :n from CREQ where REQID=:rid;
+  if sqlcode<>0; exec sql rollback; return; endif;
+  if n>0; rc='DUPREQUEST';
+  else;
+   exec sql insert into CREQ values (:rid,:act,:cid,:pid,:who,:dt,:ver,:amt,:pay,:ap,:txt);
+   if sqlcode<>0; exec sql rollback; return; endif;
+  endif;
+ endif;
+ stat='A'; if rc<>'OK'; stat='E'; endif;
+ exec sql update CINBOUND set IMPSTAT=:stat,RESULT=:rc where SEQNO=:seq;
+ if sqlcode<>0; exec sql rollback; return; endif;
+ exec sql commit;
+ if sqlcode<>0; exec sql rollback; return; endif;
+enddo;
+*inlr=*on;
+return;

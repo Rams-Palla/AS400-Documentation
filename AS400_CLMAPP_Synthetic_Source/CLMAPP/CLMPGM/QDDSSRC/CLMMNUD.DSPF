@@ -1,0 +1,9 @@
+     A                                      DSPSIZ(24 80 *DS3)
+     A                                      CA03(03)
+     A          R MENUREC
+     A                                  1  2'SYNTHETIC MOTOR CLAIMS - MAIN MENU'
+     A                                  4  2'1=Request  2=Claim inquiry'
+     A            OPT            1A  B  4 35
+     A                                  6  2'Status'
+     A            MMSG          40A  O  6 25
+     A                                 23  2'F3=Exit   Enter=Continue'

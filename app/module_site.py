@@ -65,12 +65,13 @@ def complete_journey(journey):
 
 
 class BusinessSite:
-    def __init__(self, document, members, sources, graphs, render_graphs):
+    def __init__(self, document, members, sources, graphs, render_graphs, *, snapshot=None):
         self.doc = document
         self.members = members
         self.sources = sources
         self.graphs = graphs
         self.render_graphs = render_graphs
+        self.snapshot = snapshot
         self.pages = {}
         self.claims = {row["id"]: row for section in document["sections"] for row in section["claims"]}
         self.traces = {row["claim_id"]: row["evidence"] for row in document["traceability"]}
@@ -1198,13 +1199,15 @@ class BusinessSite:
 
     def add_business_rule_index(self, primary, technical):
         from .business_rules import BUSINESS, build_catalog
+        from .rule_correlations import insert_bindings
 
         operations = [op for op in self.operation_records.values() if "module_id" in op]
-        self.rule_catalog = build_catalog(self.doc, self.modules, operations, self.sources, self.members,
+        rule_inputs = {**self.doc, "_insert_bindings": insert_bindings(self.snapshot)}
+        self.rule_catalog = build_catalog(rule_inputs, self.modules, operations, self.sources, self.members,
                                           lambda path: file_key(path) + ".html",
                                           lambda path, line: f"{source_key(path)}.html#L{line}", self.claim_destinations)
         catalog = self.rule_catalog
-        if not catalog["rules"]:
+        if not catalog["rules"] and not catalog["program_observations"]:
             return
         page = self.page("business_rule_index", "Business Rule Index", primary)
         main_link = Link(page.url, page.title)
@@ -1218,7 +1221,7 @@ class BusinessSite:
 
         for rule in catalog["rules"]:
             business = rule["classification"] in BUSINESS
-            for module in rule["modules"] if business else []:
+            for module in rule["modules"] if business and rule["scope"] != "cross-cutting control" else []:
                 matching = [op for op in rule["operations"] if op["module"] == module["id"]]
                 for op in matching or [{"title": "Operation assignment unresolved", "url": None, "id": None}]:
                     labels = sorted({c["name"] for c in rule["capabilities"] if op["id"] in c["operations"] or not c["operations"]})
@@ -1226,7 +1229,9 @@ class BusinessSite:
                         groups[(module["name"], module["url"])][label][(op["title"], op["url"])].append(rule)
             for link in [*rule["modules"], *rule["operations"], *rule["workflows"], *rule["implementations"]]:
                 reverse[link["url"]][rule["id"]] = rule
-            if not business:
+            if rule["scope"] == "cross-cutting control":
+                groups[("Shared controls", None)]["Shared caller controls"][("", None)].append(rule)
+            elif not business:
                 section = "Unresolved findings" if rule["scope"] == "unresolved review" else "Technical and application controls"
                 groups[(section, None)][rule["scope"]][("", None)].append(rule)
             elif not rule["modules"]:
@@ -1251,9 +1256,17 @@ class BusinessSite:
                 node.add(key, title, rule_links(records.values()))
         page.add("business_rule_records", "Rule details and implementation evidence",
                  "".join(self.business_rule_record(rule) for rule in catalog["rules"]))
+        page.add("business_decision_aliases", "Previous decision references", "".join(
+            f'<p id="{legacy}">{Link(f"{page.url}#{canonical}", "Open canonical decision").html()}</p>'
+            for legacy, canonical in catalog.get("decision_aliases", {}).items()))
         page.add("business_rule_aliases", "Previous rule references", "".join(
             f'<p id="{legacy}">{Link(f"{page.url}#{canonical}", f"Open consolidated rule {canonical}").html()}</p>'
             for legacy, canonical in catalog["aliases"].items()))
+        page.add("program_rule_observations", "Program responsibility observations", "".join(
+            f'<h3 id="{esc(item["id"])}">{esc(item["title"])}</h3>' +
+            list_items([*(Link(f["url"], "Original program finding") for f in item["findings"] if f["url"]),
+                        *(Link(ref["first"], ref["path"]) for ref in item["evidence"])])
+            for item in catalog["program_observations"]))
         page.add("business_rule_catalog_assets", "Catalog and validation",
                  list_items([Link("business-rule-catalog.json", "Machine-readable catalog"),
                              Link("business-rule-validation.json", "Deterministic validation and unresolved findings"),
@@ -1279,9 +1292,9 @@ class BusinessSite:
                                ("outcome_reason", "Outcome evidence"), ("caller_effect", "Caller effect")):
                 body.append(f'<p><strong>{label}</strong></p><p data-rule-field="{decision["id"]}-{key}">'
                             f'{esc(decision[key])}</p>')
-            if decision["authored_outcome"] and decision["outcome_status"] == "source verified":
-                body.append(paragraph("Accepted finding context · " + decision["authored_outcome"]))
             body.append(list_items(Link(ref, "Verified finding source") for ref in decision["evidence"]) + "</div>")
+        body.append(list_items(Link(f'business_rule_index.html#{item["id"]}', item["condition"])
+                               for item in rule.get("decision_references", [])))
         body.extend([
             rows(["Implementation evidence", "Role", "First source line", "Last source line"],
                  ([Link(ref["member"], ref["path"]), ref["role"], Link(ref["first"], str(ref["start"])),
@@ -1787,14 +1800,15 @@ WARN_IF_UNDOCUMENTED = NO
         site_model["executable_responsibilities"] = site.canonical["components"]
         site_model["operation_aliases"] = site.operation_aliases
         site_model["supporting_definitions"] = definitions
-    if site.rule_catalog["rules"]:
+    if site.rule_catalog["rules"] or site.rule_catalog["program_observations"]:
         from .business_rules import validate_catalog
 
         assets["business-rule-catalog.json"] = encode(site.rule_catalog)
         assets["application-agnostic-audit.json"] = (ROOT / "blueprints/golden/application-agnostic-audit.json").read_bytes()
         assets["business-rule-validation.json"] = encode(validate_catalog(
             site.rule_catalog, site.doc["rules"], assets, site.sources, {m["id"] for m in site.modules},
-            {o["id"] for o in site.operation_records.values() if "module_id" in o}))
+            {o["id"] for o in site.operation_records.values() if "module_id" in o}, site.functional_workflows,
+            lambda path, line: f"{source_key(path)}.html#L{line}"))
         site_model["business_rule_index"] = site.rule_catalog["entry"]
     if site.functional_workflows:
         from .workflow_prerequisites import validate_publication

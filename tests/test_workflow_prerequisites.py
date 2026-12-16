@@ -4,7 +4,8 @@ import pytest
 
 from app.calculation_control import boolean_shape
 from app.store import digest, encode
-from app.workflow_prerequisites import effective_narratives, possible, validate_publication
+from app.workflow_prerequisites import (authorization, effective_narratives, invocation_context, possible, record_controls,
+                                        validate_publication)
 from scripts.evaluate_workflow_prerequisites import ACTIONS, APPROVAL, FINANCIAL, caller_errors, invocation_errors
 
 
@@ -15,6 +16,70 @@ def test_action_predicates_distinguish_excluded_paths_from_unknown_runtime_value
     claim = boolean_shape("result='OK' and operation<>'CREATE'")
     assert possible(claim, ("OPERATION", "'CREATE'")) == {False}
     assert possible(claim, ("OPERATION", "'OPEN'")) == {False, True}
+
+
+def test_prerequisites_discover_unrelated_bindings_and_result_values():
+    def member(path, rows):
+        return {"path": path, "graph": {"nodes": [
+            {"source": {"path": path, "line": line, "end": line}, "ordinal": index, "statement": statement,
+             "condition": condition, "result": result, "invocations": calls}
+            for index, (line, statement, condition, result, calls) in enumerate(rows)]}}
+
+    def statement(line, text):
+        return line, text, None, None, []
+
+    def guard(line, condition, result):
+        return [(line, f"if {condition}", condition, None, []), (line, f"outcome='{result}'", None, result, [])]
+
+    policy = member("BINPASS", [
+        statement(1, "exec sql select REASON,UNITS into :purpose,:size from PICKREQ"),
+        statement(2, "exec sql select CLEARANCE,PERMITTED,MAXLOAD into :checked,:release,:ceiling from BADGES"),
+        *guard(3, "sqlcode=100", "MISSINGBADGE"),
+        *guard(4, "checked<>'T'", "BADGEEXPIRED"),
+        (5, "if purpose='VX'", "purpose='VX'", None, []),
+        *guard(6, "release<>'P'", "PICKDENIED"),
+        (7, "if purpose='VX' and %abs(size)>ceiling", "purpose='VX' and %abs(size)>ceiling", None, []),
+        statement(8, "exec sql select CLEARANCE,PERMITTED,MAXLOAD into :checked,:release,:ceiling from BADGES"),
+        *guard(9, "sqlcode<>0", "NEEDSUPERVISOR")])
+    driver = member("PICKDRV", [
+        (13, "BINPASS(task:outcome)", None, None, [{"target": "BINPASS"}]),
+        (14, "if outcome='GO' and job<>'WX'", "outcome='GO' and job<>'WX'", None, []),
+        statement(15, "exec sql select ETAG,DISPOSITION into :stored_tag,:stage from BINMAP"),
+        *guard(16, "sqlcode=100", "UNKNOWNBIN"),
+        *guard(17, "wanted_tag<>stored_tag", "CONFLICTTAG"),
+        *guard(18, "job='VX' and stage<>'T'", "UNTIDY"),
+        *guard(19, "job<>'VX' and stage<>'Z'", "WRONGZONE")])
+    result, call = authorization({("JOB", "'VX'"): None, ("JOB", "'WX'"): None}, driver, policy, {"line": 13})
+    assert result["financial_actions"] == ["VX"]
+    assert result["required_flag"] == "PERMITTED='P'"
+    assert result["additional_approval_actions"] == ["VX"]
+    assert "NEEDSUPERVISOR" in result["text"]
+    assert result["account_flag"] == "CLEARANCE='T'"
+    assert "nonblank" not in result["text"]
+    record = record_controls(driver, call, [22, 23], "JOB")
+    assert record["absence"] == "UNKNOWNBIN"
+    assert record["mismatch"] == "CONFLICTTAG"
+    assert [r["result"] for r in record["states"]] == ["UNTIDY", "WRONGZONE"]
+
+
+def test_invocation_configuration_is_inferred_from_commands_without_runbook_wording():
+    class Snapshot:
+        def index(self):
+            return []
+
+    target = "release/EXPORT.CLLE"
+    paths = {target: {"id": "export", "path": target, "graph": {"nodes": []}}}
+    for path, statement, calls in [
+        ("release/QUEUE.CLLE", "SBMJOB CMD(CALL PGM(WARE/EXPORT)) JOBQ(WARE/PACKING)", [{"target": target}]),
+        ("release/REGISTER.CLLE", "ADDJOBSCDE JOB(EXPORT) CMD(CALL PGM(WARE/EXPORT)) FRQ(*DAILY)", []),
+    ]:
+        paths[path] = {"id": path, "path": path, "graph": {"nodes": [{"source": {"path": path, "line": 2, "end": 2},
+            "ordinal": 0, "statement": statement, "invocations": calls}]}}
+    context = invocation_context(paths, Snapshot())["export"]
+    assert context["direct"]["command"] == "CALL PGM(WARE/EXPORT)"
+    assert context["submission"]["queue"] == "WARE/PACKING"
+    assert context["scheduler"] == {"implemented": True, "runtime_configuration_verified": False,
+                                    "sources": [{"path": "release/REGISTER.CLLE", "line": 2}]}
 
 
 def benchmark_records():

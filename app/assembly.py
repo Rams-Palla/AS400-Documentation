@@ -704,7 +704,7 @@ def package(doc, snapshot=None):
         if {claim["id"] for section in doc["sections"] for claim in section["claims"]} != {
                 trace["claim_id"] for trace in doc["traceability"]}:
             raise ValueError("Documentation claims and traceability records do not reconcile.")
-        site = BusinessSite(doc, members, sources, graph_names, bool(dot))
+        site = BusinessSite(doc, members, sources, graph_names, bool(dot), snapshot=snapshot)
         render_doxygen(site, temp, doxygen, dot, assets)
         doc["site"] = "site-model.json"
         doc["quality"]["renderers"] = {"html": "Business-module Doxygen reference", "doxygen": True,

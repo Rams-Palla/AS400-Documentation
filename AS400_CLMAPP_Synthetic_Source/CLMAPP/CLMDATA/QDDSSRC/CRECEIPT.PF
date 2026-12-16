@@ -1,0 +1,7 @@
+     A                                      UNIQUE
+     A          R CRECEIPTR
+     A            REQID         12A
+     A            CLAIMID       12A
+     A            RESULT        16A
+     A            VERSION        5P 0
+     A          K REQID

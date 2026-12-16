@@ -1,0 +1,8 @@
+     A                                      UNIQUE
+     A          R CDIARYR
+     A            DIARYID       12A
+     A            CLAIMID       12A
+     A            DUEDATE        8A
+     A            DIARSTAT       1A
+     A            NOTE          30A
+     A          K DIARYID

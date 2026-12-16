@@ -33,14 +33,66 @@ def final_correction(baseline, revised, catalog, validation, examples):
                 matches[0]["workflows"] and matches[0]["operations"] and matches[0]["decisions"]
                 and all(d["outcome_status"] == "source verified" and d["outcome_evidence"] for d in matches[0]["decisions"]))
             corrected.append({"title": title, "passed": passed})
-    missing = sorted(set(old_decisions) - set(new_decisions))
+    missing = sorted(set(old_decisions) - set(new_decisions) - set(catalog.get("decision_aliases", {})))
     unqualified = sorted(d["id"] for d in new_decisions.values() if not d["outcome"] or not d["outcome_reason"])
+    branch_cases = []
+    for scenario in examples:
+        for case in scenario.get("branch_effects", []):
+            matches = [d for d in new_decisions.values() if re.search(case["condition"], d["condition"], re.I)
+                       and re.search(case["action"], d["action"], re.I)]
+            branch_cases.append({"condition": case["condition"], "decisions": [d["id"] for d in matches],
+                "passed": bool(matches) and all(d.get("condition_status") == "replayed branch"
+                    and all(re.search(pattern, d["outcome"], re.I) for pattern in case["required"])
+                    and not any(re.search(pattern, d["outcome"], re.I) for pattern in case["forbidden"]) for d in matches)})
+    old_gaps = [d["id"] for d in old_decisions.values() if d.get("outcome_status") == "not evidenced"]
+    evidence_corrections = [{"id": key, "status": new_decisions.get(key, {}).get("outcome_status"),
+                             "reason": new_decisions.get(key, {}).get("outcome_reason")} for key in old_gaps]
+    gate = validation.get("condition_to_effect", {})
+    sql_cases = []
+    for scenario in examples:
+        for expected in scenario.get("sql_diagnostics", []):
+            rows = [d for d in validation.get("sql_statement_association", {}).get("indexed_diagnostics", [])
+                    if PurePosixPath(d["statement"]["path"]).name == scenario["member"] and d["guard_line"] == expected["guard"]]
+            decisions = [d for d in new_decisions.values() if d.get("sql_origin")
+                         and PurePosixPath(d["sql_origin"]["path"]).name == scenario["member"]
+                         and any(line == expected["guard"] and path == d["sql_origin"]["path"] for path, line, _ in d["source_effects"])]
+            sql_cases.append({"guard": expected["guard"], "passed": bool(rows and decisions)
+                and all(d["statement"]["line"] == expected["statement"] and d["results"] == expected["results"] for d in rows)
+                and all(d["sql_origin"]["line"] == expected["statement"] for d in decisions)})
+        for a, b in scenario.get("consolidate_pairs", []):
+            sql_cases.append({"pair": [a, b], "passed": aliases.get(a, a) == aliases.get(b, b)})
+        if keyed_id := scenario.get("keyed_rule"):
+            record = rules.get(aliases.get(keyed_id, keyed_id), {})
+            sql_cases.append({"keyed_rule": keyed_id, "passed": bool(record.get("keyed_selection"))
+                              and all(d["condition_status"] == "keyed iteration" for d in record["decisions"])})
     passed = (not missing and not unqualified and all(p["disposition"] for p in previous_candidates)
-              and all(r["passed"] for r in corrected) and bool(audit["production"]) and "acceptance_status" in validation)
+              and all(r["passed"] for r in [*corrected, *branch_cases, *sql_cases])
+              and (not branch_cases or gate.get("status") == "PASS")
+              and bool(audit["production"]) and "acceptance_status" in validation)
     return {"passed": passed, "previous_decisions": len(old_decisions), "previous_null_outcomes": sum(
         not d["outcome"] for d in old_decisions.values()), "current_decisions": len(new_decisions),
         "missing_decision_ids": missing, "unqualified_decisions": unqualified, "previous_candidate_dispositions": previous_candidates,
-        "targeted_rule_structures": corrected, "acceptance_status": validation["acceptance_status"]}
+        "targeted_rule_structures": corrected, "branch_effect_cases": branch_cases, "sql_and_keyed_cases": sql_cases,
+        "previously_unresolved_outcomes": evidence_corrections, "acceptance_status": validation["acceptance_status"]}
+
+
+def workflow_behavior(bundle):
+    """Ignore regenerated descriptive text while checking the published workflow contract."""
+    rules = read(bundle, "workflow-contracts")
+    behavior = []
+    for row in rules["workflows"]:
+        row = dict(row)
+        note = dict(row.pop("narrative", {}))
+        for key in ("trigger", "prerequisites"):
+            note.pop(key, None)
+        preconditions = [{k: v for k, v in p.items() if k not in {"text"}} for p in row.pop("preconditions", [])]
+        invocation = row.pop("invocation_context", None)
+        control = ({k: {field: v for field, v in value.items() if field != "sources"}
+                    for k, value in invocation.items() if isinstance(value, dict)} if invocation else None)
+        row.pop("shared_preconditions", None)
+        row.pop("triggers", None)
+        behavior.append((row, note, preconditions, control))
+    return behavior
 
 
 def assess(baseline, revised, examples):
@@ -50,12 +102,14 @@ def assess(baseline, revised, examples):
     validation = read(revised, "business-rule-validation")
     rules = catalog["rules"]
     preserved = ("rules", "sections", "traceability", "calculation_documentation", "canonical_operations",
-                 "source_coverage_ledger", "edges", "developer_maintenance", "workflow_prerequisites",
+                 "source_coverage_ledger", "edges", "developer_maintenance",
                  "workflow_narratives", "functional_workflows")
-    contracts = ("calculation-contracts.json", "operation-ownership.json", "workflow-contracts.json",
+    contracts = ("calculation-contracts.json", "operation-ownership.json",
                  "workflow-prerequisite-validation.json", "maintenance-journeys.json")
     diagram_assets = [name for name in baseline.namelist() if name.startswith("workflow_") and name.endswith((".dot", ".svg"))]
     regressions = [key for key in preserved if old[key] != new[key]]
+    if workflow_behavior(baseline) != workflow_behavior(revised):
+        regressions.append("Workflow prerequisite behavior, identities or graphs")
     regressions.extend(name for name in [*contracts, *diagram_assets]
                        if name not in revised.namelist() or baseline.read(name) != revised.read(name))
     release = read(revised, "release-quality")
@@ -66,6 +120,7 @@ def assess(baseline, revised, examples):
             (name != "internal_links" and value != prior_gates[name]) for name, value in gates.items()):
         regressions.append("Existing global gates or readiness")
     analyses = []
+    decisions_by_id = {d["id"]: d for rule in rules for d in rule["decisions"]}
     for scenario in examples:
         members = {scenario["member"], *scenario.get("related_members", [])}
         matched = [r for r in rules if any(PurePosixPath(impl["path"]).name in members
@@ -73,7 +128,8 @@ def assess(baseline, revised, examples):
         text = " ".join(" ".join([rule["title"], *rule["summary"], *rule["processing"], *rule["exceptions"],
                                 *rule["affected_data"], *(op["title"] for op in rule["operations"]),
                                 *(d["condition"] + " " + d["action"] + " " + (d["outcome"] or "")
-                                                         for d in rule["decisions"])]) for rule in matched)
+                                                         for d in [*rule["decisions"], *(decisions_by_id[item["id"]]
+                                                                 for item in rule.get("decision_references", []))])]) for rule in matched)
         missing = [pattern for pattern in scenario["expected"] if not re.search(pattern, text, re.I)]
         mismatched = [f"{title}: {op}" for title, op in scenario.get("excluded_operation_for", {}).items()
                       if not any(r["title"] == title and r["operations"] and
@@ -81,8 +137,9 @@ def assess(baseline, revised, examples):
         analyses.append({"example": scenario["example"], "member": scenario["member"],
                          "rules": [r["id"] for r in matched], "missing": missing, "incorrect_ownership": mismatched,
                          "passed": bool(matched) and not missing and not mismatched and
-                         any(r["operations"] and r["decisions"] for r in matched)})
-    if set(old["rules"]) != {rule["id"] for rule in rules} | catalog["aliases"].keys():
+                         any(r["operations"] and (r["decisions"] or r.get("decision_references")) for r in matched)})
+    if set(old["rules"]) != {rule["id"] for rule in rules} | catalog["aliases"].keys() | {
+            r["id"] for r in catalog.get("program_observations", [])}:
         regressions.append("Stable rule IDs changed")
     correction = final_correction(baseline, revised, catalog, validation, examples)
     baseline_catalog = read(baseline, "business-rule-catalog") if "business-rule-catalog.json" in baseline.namelist() else None

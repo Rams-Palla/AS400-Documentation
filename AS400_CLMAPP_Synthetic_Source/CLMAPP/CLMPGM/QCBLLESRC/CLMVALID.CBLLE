@@ -1,0 +1,19 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CLMVALID.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       COPY INREC.
+       PROCEDURE DIVISION USING I-RECORD I-RESULT.
+           MOVE 'OK' TO I-RESULT
+           EVALUATE TRUE
+             WHEN I-REQ = SPACES WHEN I-CLAIM = SPACES
+             WHEN I-ACTOR = SPACES
+               MOVE 'IFKEY' TO I-RESULT
+             WHEN I-DATE IS NOT NUMERIC
+             WHEN I-VERSION IS NOT NUMERIC
+             WHEN I-CENTS IS NOT NUMERIC
+               MOVE 'IFNUMERIC' TO I-RESULT
+             WHEN I-SIGN NOT = '+' AND I-SIGN NOT = '-'
+               MOVE 'IFSIGN' TO I-RESULT
+           END-EVALUATE
+           GOBACK.

@@ -1,0 +1,42 @@
+**free
+ctl-opt dftactgrp(*no) actgrp(*caller) option(*srcstmt);
+dcl-pi *n;
+  rid char(12) const;
+  rc char(16);
+end-pi;
+dcl-s cid char(12);
+dcl-s pid char(12);
+dcl-s loss char(8);
+dcl-s ver packed(5:0);
+dcl-s starts char(8); dcl-s ends char(8); dcl-s ps char(1);
+dcl-s ccy char(3); dcl-s party char(12); dcl-s blocked char(1);
+dcl-s n int(10);
+dcl-pr Term extpgm('CLMTERM');
+  lossDate char(8) const; beginDate char(8) const;
+  endDate char(8) const; state char(1) const; result char(16);
+end-pr;
+rc='OK';
+exec sql select CLAIMID, POLICYID, EVENTDATE, EXPVER into :cid, :pid, :loss, :ver from CREQ where REQID=:rid;
+if sqlcode<>0; rc='SQLERROR'; return; endif;
+if ver<>0; rc='VERSION'; return; endif;
+exec sql select count(*) into :n from CCLAIM where CLAIMID=:cid;
+if sqlcode<>0; rc='SQLERROR'; return; endif;
+if n>0; rc='EXISTS'; return; endif;
+exec sql select EFFDATE,EXPDATE,POLSTAT,CURRENCY,PARTYID
+  into :starts,:ends,:ps,:ccy,:party from CPOL where POLICYID=:pid;
+if sqlcode=100; rc='NOPOLICY'; return; endif;
+if sqlcode<>0; rc='SQLERROR'; return; endif;
+Term(loss:starts:ends:ps:rc);
+if rc<>'OK'; return; endif;
+exec sql select BLOCKED into :blocked from CPART where PARTYID=:party;
+if sqlcode<>0; rc='NOPARTY'; return; endif;
+if blocked='Y'; rc='BLOCKED'; return; endif;
+exec sql select count(*) into :n from CCOV where POLICYID=:pid and COVCODE='COL';
+if sqlcode<>0; rc='SQLERROR'; return; endif;
+if n=0; rc='NOCOVER'; return; endif;
+exec sql insert into CCLAIM values (:cid,:pid,:loss,'O',:ccy,0);
+if sqlcode<>0; rc='SQLERROR'; return; endif;
+exec sql insert into CFEAT values (:cid,'COL',0,0,0,0,0);
+if sqlcode<>0; rc='SQLERROR'; endif;
+
+return;
