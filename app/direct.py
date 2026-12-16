@@ -54,6 +54,13 @@ def direct_settings():
     return {"endpoint": f"https://{url.hostname}/openai/v1/", "primary": primary}
 
 
+def local_api_key(mode=MODE):
+    """Read local inference credentials, preserving the legacy API_KEY setting."""
+    if mode != "local":
+        return ""
+    return (os.getenv("AZURE_OPENAI_API_KEY") or os.getenv("API_KEY") or "").strip()
+
+
 class DirectAgent:
     def __init__(self, role, settings=None, *, request_hooks=None):
         if role not in ROLES:
@@ -71,7 +78,7 @@ class DirectAgent:
         from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
         async with AsyncExitStack() as resources:
-            key = (os.getenv("AZURE_OPENAI_API_KEY") or "").strip() if MODE == "local" else ""
+            key = local_api_key()
             if key:
                 auth = key
             else:

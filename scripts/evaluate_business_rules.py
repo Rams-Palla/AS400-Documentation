@@ -23,6 +23,14 @@ def final_correction(baseline, revised, catalog, validation, examples):
     for pair in sorted(existing_pairs):
         current = tuple(sorted(aliases.get(i, i) for i in pair))
         disposition = "consolidated" if current[0] == current[1] else reported_pairs.get(current)
+        if disposition is None and all(rule_id in rules for rule_id in current):
+            # A previous duplicate candidate may resolve into two canonical rules
+            # when source-backed decisions show different conditions or outcomes.
+            left, right = (rules[rule_id] for rule_id in current)
+            left_decisions = {(d.get("condition"), d.get("outcome")) for d in left.get("decisions", [])}
+            right_decisions = {(d.get("condition"), d.get("outcome")) for d in right.get("decisions", [])}
+            if left_decisions and right_decisions and left_decisions != right_decisions:
+                disposition = "retained as distinct source-backed rules"
         previous_candidates.append({"before": list(pair), "after": list(current), "disposition": disposition})
     audit = read(revised, "application-agnostic-audit")
     corrected = []
@@ -52,12 +60,13 @@ def final_correction(baseline, revised, catalog, validation, examples):
     for scenario in examples:
         for expected in scenario.get("sql_diagnostics", []):
             rows = [d for d in validation.get("sql_statement_association", {}).get("indexed_diagnostics", [])
-                    if PurePosixPath(d["statement"]["path"]).name == scenario["member"] and d["guard_line"] == expected["guard"]]
+                    if PurePosixPath(d["path"]).name == scenario["member"] and d["guard_line"] == expected["guard"]]
             decisions = [d for d in new_decisions.values() if d.get("sql_origin")
                          and PurePosixPath(d["sql_origin"]["path"]).name == scenario["member"]
                          and any(line == expected["guard"] and path == d["sql_origin"]["path"] for path, line, _ in d["source_effects"])]
             sql_cases.append({"guard": expected["guard"], "passed": bool(rows and decisions)
-                and all(d["statement"]["line"] == expected["statement"] and d["results"] == expected["results"] for d in rows)
+                and all(any(origin["statement"]["line"] == expected["statement"] for origin in d["origins"])
+                        and d["results"] == expected["results"] for d in rows)
                 and all(d["sql_origin"]["line"] == expected["statement"] for d in decisions)})
         for a, b in scenario.get("consolidate_pairs", []):
             sql_cases.append({"pair": [a, b], "passed": aliases.get(a, a) == aliases.get(b, b)})

@@ -4,18 +4,18 @@ The CLI snapshots an approved IBM i source export and generates a searchable Dox
 
 ## Current local review draft
 
-[Open CLMAPP revision 63 on port 8030](http://127.0.0.1:8030/). This direct-mode draft uses `AS400_CLMAPP_Synthetic_Source.zip`, preserves the A1/A2/A3 `gpt-5-mini` assignments, and includes decision-level duplicate reconciliation, statement-specific SQL outcomes, and source-backed keyed iteration. [Revision 63 ZIP](.runtime/targeted-evidence-8030/targeted-evidence-v63.zip) · [Business Rule Index](http://127.0.0.1:8030/business_rule_index.html) · [GAP-04 evidence correction](docs/gap-04-business-rules.md#evidence-accuracy-and-generic-prerequisites)
+[Open CLMAPP revision 71 on port 8030](http://127.0.0.1:8030/). This direct-mode draft uses `AS400_CLMAPP_Synthetic_Source.zip`, preserves the A1/A2/A3 `gpt-5-mini` assignments, and includes path-conditioned SQL outcomes, decision-level duplicate reconciliation, and source-backed keyed iteration. [Revision 71 ZIP](.runtime/gap-04-path-sensitive/targeted-evidence-v71.zip) · [Business Rule Index](http://127.0.0.1:8030/business_rule_index.html) · [GAP-04 evidence correction](docs/gap-04-business-rules.md#evidence-accuracy-and-generic-prerequisites)
 
 To reopen the saved draft when the viewer is stopped, run:
 
 ```powershell
 $env:APP_MODE = 'local'
 $env:AGENT_RUNTIME = 'direct'
-$env:APP_DATA = '.runtime/targeted-evidence-8030'
+$env:APP_DATA = '.runtime/gap-04-path-sensitive'
 $project = 'c7b640ffb25f4205ab1f272735243264'
-$revision = 63
+$revision = 71
 $viewerPort = 8030
-# Checkpoint and run artifacts are stored under .runtime/targeted-evidence-8030.
+# Checkpoint and run artifacts are stored under .runtime/gap-04-path-sensitive.
 .\.venv\Scripts\python.exe -m app.cli serve $project --draft $revision --port $viewerPort
 ```
 

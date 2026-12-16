@@ -11,7 +11,8 @@ from .store import digest, encode
 
 BUSINESS = {"business policy and eligibility", "business calculation and financial",
             "authorization and approval", "data validation", "state transition and lifecycle"}
-TECHNICAL = {"interface and integration", "operational and batch control", "technical processing and error handling"}
+TECHNICAL = {"interface and integration", "operational and batch control", "technical processing and error handling",
+             "data access and reporting selection"}
 GENERIC = re.compile(r"^(?:[\w./ -]+ )?(?:(?:implementation|implemented|program|material|business|decision|validation|error handling|and)\s+)*(?:rules|guards|decision table|rule mapping)(?:\s+(?:in|implemented in|enforced by)\s+[\w.]+)?$", re.I)
 BROAD_TITLE = re.compile(r"\b(?:rules? implemented by|validation rules|implemented decision rules|result-code mapping|guards? and (?:rc|error) mapping)\b", re.I)
 INLINE_CITATION = re.compile(r"\s*\((?:R\d+|(?:lines?|steps?)\s+\d+)[^()\n]*\)", re.I)
@@ -85,6 +86,24 @@ def classify(claims, evidence, calculations):
     if kinds & {"technical processing", "control logic", "data lineage"}:
         return "technical processing and error handling", "The accepted finding describes a processing mechanism or control."
     return "unresolved", "The source evidence does not establish a business or technical classification at this scope."
+
+
+def reclassify_keyed_selection(rule):
+    """Exclude keyed report mechanics from business-policy counts absent a policy decision."""
+    if not (rule.get("keyed_selection") and rule.get("decisions")):
+        return False
+    if not all(decision.get("condition_status") == "keyed iteration" and
+               decision.get("outcome_status") == "source verified" for decision in rule["decisions"]):
+        return False
+    rule["classification"] = "data access and reporting selection"
+    rule["classification_basis"] = (
+        "The source verifies keyed record selection and report output; it does not establish a business eligibility policy.")
+    rule["scope"], rule["scope_reason"] = rule_scope(rule["classification"], rule["operations"],
+        rule["evidence"], rule["evidence"], rule["workflows"], rule["summary"])
+    if not rule["capabilities"]:
+        rule["capability_status"] = "not applicable"
+        rule["capability_reason"] = "The source verifies a reporting selection mechanism without establishing a business capability."
+    return True
 
 
 def overlaps(ref, path, start, end):
@@ -304,6 +323,8 @@ def rule_scope(classification, operations, direct, evidence, workflows, summary)
         return "application operations", "The evidence controls application entry, job execution, or environment administration."
     if classification == "technical processing and error handling":
         return "shared technical control", "The source governs technical processing without an evidenced business-operation assignment."
+    if classification == "data access and reporting selection":
+        return "shared technical control", "The source proves data selection and reporting behavior without establishing a business eligibility policy."
     return "unresolved ownership", "The executable evidence establishes a business decision, but neither canonical ownership nor shared caller evidence identifies an operation."
 
 
@@ -421,7 +442,8 @@ def build_catalog(document, modules, operations, sources, members, member_url, s
             key = keyed_selection_key(controls)
             if key and any(PurePosixPath(r["path"]).stem.upper() == key[3] and r["path"] in linked(document, key[1])
                            and re.search(r"\bK\s+\w+\s*$", r["source_excerpt"], re.M) for r in evidence):
-                classification, reason = "data validation", "The RPG keyed reads use the key declared in the linked file definition."
+                classification, reason = ("data access and reporting selection",
+                                          "The source verifies keyed record selection and reporting output; it does not establish business eligibility policy.")
         if not operations_for_rule and classification in BUSINESS and any(
                 w["id"] == flow["id"] and not flow["operation"] and flow["graph"] and any(
                     node["type"] == "loop" for node in flow["graph"]["nodes"])
@@ -483,6 +505,8 @@ def build_catalog(document, modules, operations, sources, members, member_url, s
             "limitations": limitations, "review_findings": missing})
     catalog = reconcile(result)
     keyed_aliases = verify_keyed_rules(catalog["rules"], document, sources, member_url, source_url)
+    for rule in catalog["rules"]:
+        reclassify_keyed_selection(rule)
     decision_aliases, dispositions = canonical_decisions(catalog["rules"])
     by_id = {rule["id"]: rule for rule in catalog["rules"]}
     owner = {decision["id"]: rule["id"] for rule in catalog["rules"] for decision in rule["decisions"]}
@@ -664,6 +688,20 @@ def same_decision_scope(first, second):
     if len(authored) >= 2 and (ac <= bc or bc <= ac):
         return ("The overlapping executable scopes report the same predicates and assigned values. "
                 "The narrower or differently worded account is retained as evidence."), []
+    direct_a = [ref for ref in first["evidence"] if ref["role"] == "direct"]
+    direct_b = [ref for ref in second["evidence"] if ref["role"] == "direct"]
+    overlap = sorted({(a_ref["path"], max(a_ref["start"], b_ref["start"]),
+                       min(a_ref["end"], b_ref["end"]))
+                      for a_ref in direct_a for b_ref in direct_b
+                      if a_ref["path"] == b_ref["path"] and
+                      max(a_ref["start"], b_ref["start"]) <= min(a_ref["end"], b_ref["end"])})
+    summaries_a = set(re.findall(r"\w+", " ".join(first["summary"]).casefold()))
+    summaries_b = set(re.findall(r"\w+", " ".join(second["summary"]).casefold()))
+    summary_similarity = len(summaries_a & summaries_b) / len(summaries_a | summaries_b) if summaries_a | summaries_b else 0
+    if (first.get("comparison_title") == second.get("comparison_title") and operations and
+            paths == others and overlap and summaries_a != summaries_b and summary_similarity >= 0.35):
+        return ("Same titled rule, exact operation and implementation scope, and overlapping verified source range. "
+                "The canonical record retains both findings and all verified details."), overlap
     return None
 
 
@@ -859,7 +897,7 @@ def validate_catalog(catalog, original, assets, sources, module_ids, operation_i
     if any(old not in entry.anchors or new not in current_decisions or old in current_decisions
            for old, new in catalog.get("decision_aliases", {}).items()):
         issues.append("A historical decision alias does not resolve.")
-    from .business_rule_sql import STATUS, context, diagnostic_arm, subject
+    from .business_rule_sql import STATUS, association_status, diagnostic_arm, origins, subject
 
     sql_replayed = 0
     sql_index, statement_index, no_origin = {}, {}, {}
@@ -872,18 +910,30 @@ def validate_catalog(catalog, original, assets, sources, module_ids, operation_i
                     "path": source["path"], "line": source["line"], "end": source["end"],
                     "operation": parsed_sql[0], "targets": list(parsed_sql[1])}
             if STATUS.search(guard.get("condition") or ""):
-                origin = context(flow, guard)
-                if origin is None:
-                    no_origin[source["path"], source["line"], guard["condition"]] = {
-                        "path": source["path"], "line": source["line"], "condition": guard["condition"],
-                        "reason": "The verified graph does not identify one immediately applicable SQL statement."}
+                resolved = origins(flow, guard)
+                key = source["path"], source["line"], guard["condition"]
+                if not resolved:
+                    no_origin[key] = {"path": source["path"], "line": source["line"],
+                        "condition": guard["condition"],
+                        "reason": "No reaching SQL statement was identified on the verified graph paths."}
                     continue
                 arm = diagnostic_arm(flow, guard)
-                key = origin["path"], origin["line"], guard["source"]["line"], guard["condition"]
-                sql_index[key] = {"statement": origin, "guard_line": guard["source"]["line"], "condition": guard["condition"],
-                                  "results": sorted({n["result"] for n in arm if n.get("result")}),
-                                  "effects": [{"line": n["source"]["line"], "statement": n["statement"]}
-                                              for n in arm if n["source"] and n["statement"]]}
+                diagnostic = sql_index.setdefault(key, {"path": source["path"], "guard_line": source["line"],
+                    "condition": guard["condition"], "origins": [],
+                    "results": sorted({n["result"] for n in arm if n.get("result")}),
+                    "effects": [{"line": n["source"]["line"], "statement": n["statement"]}
+                                for n in arm if n["source"] and n["statement"]]})
+                for row in resolved:
+                    association = {"statement": row["origin"],
+                                   "diagnostic_path_conditions": row["diagnostic_path_conditions"]}
+                    source_identity = (row["origin"]["path"], row["origin"]["line"], row["origin"]["operation"],
+                                       tuple(row["origin"]["targets"]), tuple(row["origin"]["path_conditions"]))
+                    existing_identities = {(item["statement"]["path"], item["statement"]["line"],
+                                             item["statement"]["operation"], tuple(item["statement"]["targets"]),
+                                             tuple(item["statement"]["path_conditions"]))
+                                            for item in diagnostic["origins"]}
+                    if source_identity not in existing_identities:
+                        diagnostic["origins"].append(association)
     keyed_replayed = 0
     if ids | aliases.keys() | observation_ids != set(original) or ids & (aliases.keys() | observation_ids) or len(ids) != len(rules) or any(
             target not in ids or legacy not in entry.anchors for legacy, target in aliases.items()):
@@ -1001,14 +1051,15 @@ def validate_catalog(catalog, original, assets, sources, module_ids, operation_i
             issues.append("A duplicate candidate lacks valid IDs or a review disposition.")
         pairs.add(pair)
     counts = Counter(r["classification"] for r in rules)
-    handled = {(path, line) for path, line, _, _ in sql_index}
+    handled = {(path, line) for path, line, _ in sql_index}
+    sql_cross_associated = sum("diagnostic is attached" in item["reason"] for item in branch_issues)
     if branch_issues:
         issues.append("At least one decision outcome fails deterministic branch replay.")
     pending = [r for r in catalog["duplicate_candidates"] if r["disposition"] == "SME review required"]
     distinct = [r for r in catalog["duplicate_candidates"] if r["disposition"].startswith("retained with distinct")]
-    material_open = bool(orphan or capability_gaps or any(r["material_business_rule"] for r in outcome_gaps) or pending
+    material_open = bool(no_origin or orphan or capability_gaps or any(r["material_business_rule"] for r in outcome_gaps) or pending
                          or any(r["classification"] in BUSINESS and not (r["decisions"] or r.get("decision_references")) for r in rules))
-    return {"status": "FAIL" if issues else "PASS" if rules else "NOT APPLICABLE", "counts": {
+    return {"status": "FAIL" if issues else "QUALIFIED" if no_origin else "PASS" if rules else "NOT APPLICABLE", "counts": {
         "total": len(rules), "business_policy_family": sum(counts[k] for k in BUSINESS),
         "technical_and_control": sum(counts[k] for k in TECHNICAL), "unresolved": len(unresolved),
         "orphans": len(orphan), "duplicate_candidates": len(catalog["duplicate_candidates"]),
@@ -1025,12 +1076,25 @@ def validate_catalog(catalog, original, assets, sources, module_ids, operation_i
         "condition_to_effect": {"status": "FAIL" if branch_issues else "PASS", "replayed_decisions": branch_count,
                                 "cross_member_decisions": cross_count, "qualification": dict(conditions),
                                 "errors": branch_issues},
-        "sql_statement_association": {"status": "FAIL" if branch_issues or any("provenance" in issue for issue in issues)
-                                       else "PASS", "replayed_decisions": sql_replayed,
-                                       "indexed_diagnostics": list(sql_index.values()),
-                                       "statements": [{**value, "diagnostic_evidenced": key in handled}
-                                                      for key, value in statement_index.items()],
-                                       "unresolved_diagnostics": list(no_origin.values())},
+        "sql_statement_association": {
+            "status": association_status(bool(no_origin) or any("SQL predicate lacks" in issue for issue in issues),
+                                          sql_cross_associated),
+            "qualification": ("All SQL diagnostics have verified statement origins and path conditions."
+                              if not no_origin else
+                              "Unresolved SQL diagnostics remain; this report is not a full PASS."),
+            "total_sql_statements": len(statement_index),
+            "total_sql_diagnostics": len(sql_index) + len(no_origin),
+            "single_origin_associations": sum(len(row["origins"]) == 1 for row in sql_index.values()),
+            "multi_origin_path_conditioned_associations": sum(len(row["origins"]) > 1 for row in sql_index.values()),
+            "unresolved_diagnostic_count": len(no_origin),
+            "incorrect_or_cross_associated_outcomes": sql_cross_associated,
+            "replayed_decisions": sql_replayed,
+            "indexed_diagnostics": [{**value, "origins": sorted(value["origins"],
+                key=lambda item: (item["statement"]["path"], item["statement"]["line"],
+                                 item["statement"]["path_conditions"]))} for value in sql_index.values()],
+            "statements": [{**value, "diagnostic_evidenced": key in handled}
+                           for key, value in statement_index.items()],
+            "unresolved_diagnostics": list(no_origin.values())},
         "keyed_selection": {"replayed_rules": keyed_replayed},
         "decision_dispositions": catalog.get("decision_dispositions", []),
         "program_observations": [{"id": r["id"], "title": r["title"], "scope": r["scope"]} for r in observations],

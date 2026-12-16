@@ -5,12 +5,13 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from .agents import SECTIONS
@@ -24,6 +25,19 @@ from .maintenance import build_reference, compare_signatures
 from .manual import (consolidate_risks, evidence_status, inventory_status, quality_gates, reconcile_edges, redact_lines, redact_record,
                      redact_text, risk_register, source_references, stable_id, verdicts_for)
 from .store import digest, encode
+
+
+@contextmanager
+def _package_workdir():
+    """Use a workspace temp directory whose inherited Windows ACL permits renderer writes."""
+    root = ROOT / ".runtime" / "package-work"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"render-{uuid4().hex}"
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
 
 
 def assemble(project, discovery, author, review, sources=None, snapshot=None, *, provenance=None, analysis=None, previous=None):
@@ -645,8 +659,7 @@ def package(doc, snapshot=None):
                                      "operations": len(runbook)}
     doc["relationship_views"] = {}
     model = doc.get("developer_maintenance") or developer_index(doc, snapshot)
-    with tempfile.TemporaryDirectory() as directory:
-        temp = Path(directory)
+    with _package_workdir() as temp:
         dot = shutil.which(os.getenv("GRAPHVIZ_DOT", "dot"))
         doxygen = shutil.which(os.getenv("DOXYGEN_PATH", "doxygen"))
         if not doxygen:

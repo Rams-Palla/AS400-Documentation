@@ -433,12 +433,13 @@ def branch_errors(decision, workflows, source_url):
             return ["The proof contains an effect from outside the selected branch."]
         nodes = [guard, *arm]
         if SQL_STATUS.search(guard["condition"]):
-            from .business_rule_sql import condition_label, context
+            from .business_rule_sql import condition_label, origins
 
-            actual = context(flow, guard)
-            if not actual or actual != decision.get("sql_origin") or condition_label(guard["condition"], actual) != decision["condition"]:
+            actual = [row["origin"] for row in origins(flow, guard)
+                      if row["origin"] == decision.get("sql_origin")]
+            if not actual or condition_label(guard["condition"], actual[0]) != decision["condition"]:
                 return ["The diagnostic is attached to a different SQL statement."]
-            nodes.insert(0, flow.nodes[actual["node"]])
+            nodes.insert(0, flow.nodes[actual[0]["node"]])
         for node in nodes:
             if source := node["source"]:
                 anchors.add(source_url(source["path"], source["line"]))

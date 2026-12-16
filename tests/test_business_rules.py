@@ -60,6 +60,19 @@ def test_duplicate_detection_flags_overlapping_equivalent_decisions_but_keeps_id
     assert len(reviewed["rules"]) == 3
 
 
+def test_titled_rule_consolidation_requires_shared_scope_and_related_explanatory_detail():
+    from app.business_rules import same_decision_scope
+
+    common = {"comparison_title": "Validate submitted record", "operations": [{"id": "op-generic"}],
+              "implementations": [{"path": "GENERIC/PROGRAM.SQLRPGLE"}], "decisions": [],
+              "evidence": [{"role": "direct", "path": "GENERIC/PROGRAM.SQLRPGLE", "start": 4, "end": 12}]}
+    first = {**common, "summary": ["Validate submitted record against owner and state before update"]}
+    duplicate = {**common, "summary": ["Validate submitted record using owner and state checks before applying update"]}
+    assert same_decision_scope(first, duplicate)
+    duplicate["summary"] = first["summary"]
+    assert same_decision_scope(first, duplicate) is None
+
+
 def test_atomic_consolidation_retains_previous_id_and_combines_findings():
     catalog, _, _ = build_example()
     primary, = catalog["rules"]
@@ -161,6 +174,61 @@ def test_sql_else_if_keeps_the_lookup_whose_status_it_tests():
     guards = {n["source"]["line"]: n for n in flow.nodes.values() if n.get("condition")}
     assert {line: context(flow, guard)["targets"] for line, guard in guards.items()} == {
         3: ["DOCKS"], 5: ["STOCKBINS"], 6: ["STOCKBINS"]}
+
+
+def test_merged_sql_diagnostic_retains_each_reaching_origin_and_action_path():
+    from app.business_rule_evidence import FlowEvidence
+    from app.business_rule_sql import origins
+
+    def node(ident, line, kind, statement="", condition=None):
+        return {"id": ident, "type": kind, "statement": statement, "condition": condition,
+                "result": None, "source": {"path": "GENERIC.SQLRPGLE", "line": line, "end": line}}
+
+    rows = [node("dispatch", 1, "decision", "if action='OPEN'", "action='OPEN'"),
+            node("open_sql", 2, "activity", "exec sql update RECORDS set STATE='O'"),
+            node("other_action", 3, "decision", "when action='CLOSE'", "action='CLOSE'"),
+            node("close_sql", 4, "activity", "exec sql update RECORDS set STATE='C'"),
+            node("unrelated", 5, "activity", "exec sql insert into AUDITLOG values (:id)"),
+            node("guard", 6, "decision", "if sqlcode<>0", "sqlcode<>0"),
+            node("error", 7, "failure", "result='SQLERROR'"), node("done", 8, "return", "return")]
+    edges = [{"source": "dispatch", "target": "open_sql", "type": "conditional true"},
+             {"source": "dispatch", "target": "other_action", "type": "conditional false"},
+             {"source": "other_action", "target": "close_sql", "type": "conditional true"},
+             {"source": "other_action", "target": "unrelated", "type": "conditional false"},
+             {"source": "unrelated", "target": "done", "type": "sequential"},
+             {"source": "open_sql", "target": "guard", "type": "sequential"},
+             {"source": "close_sql", "target": "guard", "type": "sequential"},
+             {"source": "guard", "target": "error", "type": "conditional true"},
+             {"source": "guard", "target": "done", "type": "conditional false"}]
+    flow = FlowEvidence({"id": "generic-flow", "graph": {"nodes": rows, "transitions": edges}})
+    guard = flow.nodes["guard"]
+    found = origins(flow, guard)
+    assert {row["origin"]["line"] for row in found} == {2, 4}
+    branches = {row["origin"]["line"]: row["origin"]["path_conditions"] for row in found}
+    assert any("action='OPEN'" in condition for condition in branches[2])
+    assert any("action='CLOSE'" in condition for condition in branches[4])
+    assert all("AUDITLOG" not in str(row) for row in found)
+
+
+def test_sql_validation_never_calls_unresolved_origins_a_full_pass():
+    from app.business_rule_sql import association_status
+
+    assert association_status(False, 0) == "PASS"
+    assert association_status(True, 0) == "QUALIFIED"
+    assert association_status(False, 1) == "FAIL"
+
+
+def test_keyed_report_selection_is_not_counted_as_business_policy_without_policy_logic():
+    from app.business_rules import BUSINESS, TECHNICAL, reclassify_keyed_selection
+
+    rule = {"classification": "business policy and eligibility", "keyed_selection": {"file": "SOURCE_DRIVEN"},
+            "decisions": [{"condition_status": "keyed iteration", "outcome_status": "source verified"}],
+            "operations": [], "evidence": [], "workflows": [], "summary": [], "capabilities": []}
+    assert reclassify_keyed_selection(rule)
+    assert rule["classification"] == "data access and reporting selection"
+    assert rule["classification"] in TECHNICAL and rule["classification"] not in BUSINESS
+    rule["decisions"].append({"condition_status": "accepted finding", "outcome_status": "accepted finding"})
+    assert not reclassify_keyed_selection(rule)
 
 
 def test_catalog_validation_rejects_unsupported_links_and_rendered_rules():

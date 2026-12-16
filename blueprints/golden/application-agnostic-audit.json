@@ -4,10 +4,10 @@
   "cross_application_validation": "No second end-to-end IBM i application was tested. The warehouse fixture exercises distinct identifiers, result values, and business semantics in isolation.",
   "production": [
     {
-      "location": "app/business_rule_sql.py:sql_origin,context,candidates,diagnostic_arm",
-      "scope": "Embedded SQL statement and diagnostic provenance",
-      "observed_assumptions": "Recognizes parsed EXEC SQL operations and SQLCODE or SQLSTATE conditions. It traces only the immediate control predecessor or the false edges of the same diagnostic chain.",
-      "disposition": "Statement coordinates, SQL targets, guard predicates and branch effects are discovered from the graph. Fixture coordinates and expected results occur only in regression tests."
+      "location": "app/business_rule_sql.py:origins,_path_conditions,context,candidates,diagnostic_arm",
+      "scope": "Embedded SQL statement and SQLCODE/SQLSTATE diagnostic provenance",
+      "observed_assumptions": "Recognizes parsed EXEC SQL operations and SQLCODE or SQLSTATE guards in the verified workflow graph. Backward reaching-origin analysis stops at the nearest executed SQL operation; a separate path walk records branch constraints from the procedure entry to each possible origin.",
+      "disposition": "Merged diagnostics retain every reaching statement as a distinct path-conditioned association. Statements on another branch or beyond an intervening SQL operation are excluded. Validation reports PASS only when all diagnostics resolve and no outcome is cross-associated; unresolved cases are QUALIFIED."
     },
     {
       "location": "app/business_rules.py:decision_signature,canonical_decisions and app/rule_correlations.py:keyed_iteration",
@@ -16,10 +16,10 @@
       "disposition": "Shared decisions are linked by stable anchors. Key names, values, file names and processing effects come from source."
     },
     {
-      "location": "app/business_rules.py",
-      "scope": "GAP-04 classification, linking, and consolidation",
-      "observed_assumptions": "Generic control keywords, SQL diagnostics, accepted authoring roles, canonical operation and feature metadata, stable IDs and exact source coordinates.",
-      "disposition": "The imported findings and metadata supply domain names, programs, tables, fields, operation codes and thresholds. No benchmark values participate in mapping."
+      "location": "app/business_rules.py:classify,reclassify_keyed_selection,verify_keyed_rules and app/rule_correlations.py:keyed_iteration",
+      "scope": "Rule classification, linking, decision consolidation, and keyed file processing",
+      "observed_assumptions": "Classification uses source-backed decision status, accepted finding metadata, canonical operation and feature metadata, and verified keyed-file evidence. Keyed iteration recognizes IBM i SETLL/READE operations, DDS key declarations, an EOF loop, and its processing/output path.",
+      "disposition": "A rule supported only by verified keyed iteration is classified as data access and reporting selection, not business policy. Additional independently verified policy decisions prevent that reclassification. Decision and rule IDs remain stable; names, values, keys, files and effects are derived from source."
     },
     {
       "location": "app/business_rule_evidence.py",
@@ -47,9 +47,22 @@
     }
   ],
   "regression_only": [
-    {"location": "tests/fixtures/business-rule-examples.json", "content": "CLMAPP member names, outcomes, and business examples."},
-    {"location": "tests/test_business_rules.py", "content": "Isolated warehouse policy and control examples with unrelated names and values."},
-    {"location": "tests/test_workflow_prerequisites.py", "content": "Unrelated prerequisite field bindings, selectors, and result values."}
+    {
+      "location": "tests/fixtures/business-rule-examples.json",
+      "content": "CLMAPP member names, outcomes, and business examples."
+    },
+    {
+      "location": "tests/test_business_rules.py",
+      "content": "Isolated warehouse policy and control examples with unrelated names and values."
+    },
+    {
+      "location": "tests/test_workflow_prerequisites.py",
+      "content": "Unrelated prerequisite field bindings, selectors, and result values."
+    },
+    {
+      "location": "tests/test_business_rules.py:test_merged_sql_diagnostic_retains_each_reaching_origin_and_action_path",
+      "content": "Synthetic graph regression for merged SQL diagnostics, separate path conditions, and exclusion of an unrelated SQL statement."
+    }
   ],
-  "method": "Inspect production Python and blueprints for the benchmark program, table, field, operation and status identifiers. Review classification and link construction by reading the source. Results are scoped to the reviewed implementation and not a second application certification."
+  "method": "Review production Python and golden blueprints for benchmark program, table, field, operation, source-coordinate and status identifiers. Confirm graph traversal and classification use parsed source and evidence, while benchmark values remain in regression fixtures. The warehouse fixture exercises distinct identifiers, values and semantics in isolation. No second end-to-end IBM i application was tested."
 }
