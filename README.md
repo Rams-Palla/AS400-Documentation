@@ -4,7 +4,7 @@ The CLI snapshots an approved IBM i source export and generates a searchable Dox
 
 ## Current local review draft
 
-[Open CLMAPP revision 71 on port 8030](http://127.0.0.1:8030/). This direct-mode draft uses `AS400_CLMAPP_Synthetic_Source.zip`, preserves the A1/A2/A3 `gpt-5-mini` assignments, and includes path-conditioned SQL outcomes, decision-level duplicate reconciliation, and source-backed keyed iteration. [Revision 71 ZIP](.runtime/gap-04-path-sensitive/targeted-evidence-v71.zip) · [Business Rule Index](http://127.0.0.1:8030/business_rule_index.html) · [GAP-04 evidence correction](docs/gap-04-business-rules.md#evidence-accuracy-and-generic-prerequisites)
+[Open CLMAPP revision 81 on port 8030](http://127.0.0.1:8030/). This direct-mode review draft uses `AS400_CLMAPP_Synthetic_Source.zip`, preserves the A1/A2/A3 Azure OpenAI `gpt-5-mini` assignments, and adds DSI-01 data structure, interface, field-lineage and validation catalogs. [Revision 81 ZIP](.runtime/gap-05-dsi-01/targeted-evidence-v81.zip) · [DSI-01 status](docs/gap-05-dsi-01.md) · [Data Structure Catalog](http://127.0.0.1:8030/data-structure-catalog.json) · [Interface Catalog](http://127.0.0.1:8030/interface-catalog.json) · [Field Lineage](http://127.0.0.1:8030/field-lineage.json) · [DSI Validation](http://127.0.0.1:8030/data-relationship-validation.json) · [DSI relationship diagram](http://127.0.0.1:8030/data-structures.svg) · [Business Rule Index](http://127.0.0.1:8030/business_rule_index.html)
 
 To reopen the saved draft when the viewer is stopped, run:
 
@@ -13,11 +13,15 @@ $env:APP_MODE = 'local'
 $env:AGENT_RUNTIME = 'direct'
 $env:APP_DATA = '.runtime/gap-04-path-sensitive'
 $project = 'c7b640ffb25f4205ab1f272735243264'
-$revision = 71
+$revision = 81
 $viewerPort = 8030
-# Checkpoint and run artifacts are stored under .runtime/gap-04-path-sensitive.
+# Source, checkpoint, run state and saved bundles are under .runtime/gap-04-path-sensitive.
 .\.venv\Scripts\python.exe -m app.cli serve $project --draft $revision --port $viewerPort
 ```
+
+The v81 export is also saved at `.runtime/gap-05-dsi-01/targeted-evidence-v81.zip`. The current run reuses the v77 analysis and documentation checkpoints; the assembly rebuild made no A1, A2 or A3 model requests.
+
+The pipeline now keeps project-scoped, compressed decoded source-member caches and exact-input A1/A2/A3 phase checkpoints in the artifact store. Cache identities include source and implementation fingerprints, evidence policy, model deployment and prompt/template inputs; cache hits are visible in phase metrics. Source cache entries contain source text and have the same project-scoped access boundary as the original export. [Checkpoint and cache design](docs/architecture.md)
 
 ## Local POC
 

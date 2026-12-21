@@ -910,22 +910,26 @@ def validate_catalog(catalog, original, assets, sources, module_ids, operation_i
                     "path": source["path"], "line": source["line"], "end": source["end"],
                     "operation": parsed_sql[0], "targets": list(parsed_sql[1])}
             if STATUS.search(guard.get("condition") or ""):
-                resolved = origins(flow, guard)
+                analysis = origins(flow, guard)
+                resolved = analysis["origins"]
                 key = source["path"], source["line"], guard["condition"]
-                if not resolved:
-                    no_origin[key] = {"path": source["path"], "line": source["line"],
-                        "condition": guard["condition"],
-                        "reason": "No reaching SQL statement was identified on the verified graph paths."}
-                    continue
                 arm = diagnostic_arm(flow, guard)
                 diagnostic = sql_index.setdefault(key, {"path": source["path"], "guard_line": source["line"],
-                    "condition": guard["condition"], "origins": [],
+                    "condition": guard["condition"], "origins": [], "coverage_instances": [],
                     "results": sorted({n["result"] for n in arm if n.get("result")}),
                     "effects": [{"line": n["source"]["line"], "statement": n["statement"]}
                                 for n in arm if n["source"] and n["statement"]]})
+                diagnostic["coverage_instances"].append({"workflow": flow.ident, **analysis["coverage"]})
+                if not analysis["coverage"]["complete"]:
+                    no_origin[key] = {"path": source["path"], "line": source["line"],
+                        "condition": guard["condition"], "coverage": analysis["coverage"],
+                        "reason": ("One or more reaching graph paths have no applicable SQL operation or remain unresolved."
+                                   if analysis["coverage"]["reaching_path_states"] else
+                                   "No entry-to-diagnostic path was established on the verified graph.")}
                 for row in resolved:
                     association = {"statement": row["origin"],
-                                   "diagnostic_path_conditions": row["diagnostic_path_conditions"]}
+                                   "diagnostic_path_conditions": row["diagnostic_path_conditions"],
+                                   "reaching_paths": row["reaching_paths"]}
                     source_identity = (row["origin"]["path"], row["origin"]["line"], row["origin"]["operation"],
                                        tuple(row["origin"]["targets"]), tuple(row["origin"]["path_conditions"]))
                     existing_identities = {(item["statement"]["path"], item["statement"]["line"],
@@ -1078,14 +1082,40 @@ def validate_catalog(catalog, original, assets, sources, module_ids, operation_i
                                 "errors": branch_issues},
         "sql_statement_association": {
             "status": association_status(bool(no_origin) or any("SQL predicate lacks" in issue for issue in issues),
-                                          sql_cross_associated),
+                                          sql_cross_associated,
+                                          all(all(instance["complete"] for instance in row["coverage_instances"])
+                                              for row in sql_index.values())),
             "qualification": ("All SQL diagnostics have verified statement origins and path conditions."
-                              if not no_origin else
-                              "Unresolved SQL diagnostics remain; this report is not a full PASS."),
+                              if not no_origin and all(all(instance["complete"] for instance in row["coverage_instances"])
+                                                       for row in sql_index.values()) else
+                              "One or more feasible paths are unassociated or unresolved; this report is not a full PASS."),
             "total_sql_statements": len(statement_index),
-            "total_sql_diagnostics": len(sql_index) + len(no_origin),
+            "total_sql_diagnostics": len(sql_index),
+            "fully_covered_diagnostics": sum(bool(row["coverage_instances"]) and all(
+                instance["complete"] for instance in row["coverage_instances"]) for row in sql_index.values()),
             "single_origin_associations": sum(len(row["origins"]) == 1 for row in sql_index.values()),
             "multi_origin_path_conditioned_associations": sum(len(row["origins"]) > 1 for row in sql_index.values()),
+            "paths_examined": sum(instance["paths_examined"] for row in sql_index.values()
+                                  for instance in row["coverage_instances"]),
+            "reaching_path_states": sum(instance["reaching_path_states"] for row in sql_index.values()
+                                         for instance in row["coverage_instances"]),
+            "paths_with_verified_origins": sum(instance["paths_with_origin"] for row in sql_index.values()
+                                                for instance in row["coverage_instances"]),
+            "paths_without_applicable_origins": sum(len(instance["paths_without_origin"])
+                                                     for row in sql_index.values() for instance in row["coverage_instances"]),
+            "unresolved_paths": sum(len(instance["unresolved_paths"])
+                                     for row in sql_index.values() for instance in row["coverage_instances"]),
+            "excluded_terminating_paths": sum(len(instance["excluded_terminating_paths"])
+                                               for row in sql_index.values() for instance in row["coverage_instances"]),
+            "path_metric_semantics": {
+                "aggregation": "Counters are summed per diagnostic coverage instance. Their populations differ and may overlap; do not add them together.",
+                "paths_examined": "Unique finite control-flow analysis states dequeued across diagnostic instances, including states that terminate before or reach the diagnostic.",
+                "reaching_path_states": "Distinct analysis states that reach a diagnostic guard, whether or not a SQL origin is available.",
+                "paths_with_verified_origins": "Reaching diagnostic states with a parsed, source-backed SQL origin; a subset of reaching_path_states.",
+                "excluded_terminating_paths": "Terminal states that ended before reaching a diagnostic guard, counted per diagnostic instance.",
+            },
+            "cycle_edges_examined": sum(instance["cycle_edges_examined"] for row in sql_index.values()
+                                         for instance in row["coverage_instances"]),
             "unresolved_diagnostic_count": len(no_origin),
             "incorrect_or_cross_associated_outcomes": sql_cross_associated,
             "replayed_decisions": sql_replayed,

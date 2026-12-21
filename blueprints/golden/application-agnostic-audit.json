@@ -4,10 +4,10 @@
   "cross_application_validation": "No second end-to-end IBM i application was tested. The warehouse fixture exercises distinct identifiers, result values, and business semantics in isolation.",
   "production": [
     {
-      "location": "app/business_rule_sql.py:origins,_path_conditions,context,candidates,diagnostic_arm",
+      "location": "app/business_rule_sql.py:origins,association_status,context,candidates",
       "scope": "Embedded SQL statement and SQLCODE/SQLSTATE diagnostic provenance",
-      "observed_assumptions": "Recognizes parsed EXEC SQL operations and SQLCODE or SQLSTATE guards in the verified workflow graph. Backward reaching-origin analysis stops at the nearest executed SQL operation; a separate path walk records branch constraints from the procedure entry to each possible origin.",
-      "disposition": "Merged diagnostics retain every reaching statement as a distinct path-conditioned association. Statements on another branch or beyond an intervening SQL operation are excluded. Validation reports PASS only when all diagnostics resolve and no outcome is cross-associated; unresolved cases are QUALIFIED."
+      "observed_assumptions": "Uses the workflow graph, parsed EXEC SQL statements, SQLCODE/SQLSTATE checks, branch edges and source coordinates. A finite forward worklist propagates the latest SQL definition and branch predicates to each diagnostic; repeated states converge for cycles. Graph edges are conservatively considered feasible because no path-condition solver is applied.",
+      "disposition": "Each entry-to-diagnostic state is accounted for as a verified origin, no-origin path, or unresolved path; paths ending before the guard and cycle edges are separately reported. A diagnostic is PASS only with complete path coverage and no cross-associated outcome. A no-origin or unresolved path makes association QUALIFIED; cross-association is FAIL."
     },
     {
       "location": "app/business_rules.py:decision_signature,canonical_decisions and app/rule_correlations.py:keyed_iteration",
@@ -28,10 +28,10 @@
       "disposition": "The graph supplies result values, conditions, callers and affected data. Unmatched outcomes remain explicitly unresolved rather than inferred from the fixture."
     },
     {
-      "location": "app/workflow_prerequisites.py:authorization,record_controls,project_preconditions",
+      "location": "app/workflow_prerequisites.py:AUTHORIZATION_RECOGNIZERS,prerequisite_recognition,authorization,record_controls,project_preconditions",
       "scope": "Shared caller prerequisite recognition",
-      "observed_assumptions": "Supported shape: a shared caller link, selector predicates, repeated account lookup bindings, amount-limit comparisons, and a subsequent record lookup with existence, comparison and state guards. SQLCODE 100 is the Db2 no-row diagnostic.",
-      "disposition": "Outcome codes, fields and operation membership come from assignments, lookup bindings and predicates. Consumers should read record_control. claim_control remains a deprecated compatibility alias with the same value."
+      "observed_assumptions": "The registry currently recognizes one source shape: paired actor lookup bindings with action and amount-limit guards, followed by caller-side record checks. IBM i applications may implement authorization and validation through different source structures. SQLCODE=100 is treated as the Db2 no-row diagnostic.",
+      "disposition": "Every source-discovered authorization dependency or supporting-validation relationship is inventoried with caller/target coordinates and observed guard/result evidence. Registered patterns report recognized; partial matches report partially recognized; unsupported patterns remain unresolved with an explicit reason. No prerequisite meaning is inferred from an unsupported relationship."
     },
     {
       "location": "app/workflow_prerequisites.py:SUBMISSION,SCHEDULE_COMMAND,invocation_context",
@@ -62,7 +62,23 @@
     {
       "location": "tests/test_business_rules.py:test_merged_sql_diagnostic_retains_each_reaching_origin_and_action_path",
       "content": "Synthetic graph regression for merged SQL diagnostics, separate path conditions, and exclusion of an unrelated SQL statement."
+    },
+    {
+      "location": "tests/test_business_rules.py:test_sql_diagnostic_reports_a_branch_that_bypasses_all_sql",
+      "content": "A bypass route is recorded without an SQL origin and prevents full PASS."
+    },
+    {
+      "location": "tests/test_business_rules.py:test_sql_origin_worklist_converges_on_a_loop_without_claiming_missing_paths_are_covered",
+      "content": "Looped reaching definitions converge and report all origins without losing path coverage."
+    },
+    {
+      "location": "tests/test_workflow_prerequisites.py:test_unrecognized_shared_prerequisite_patterns_are_reported_with_source_evidence",
+      "content": "Two structurally distinct authorization shapes with unrelated identifiers and results remain explicitly unresolved with source observations."
+    },
+    {
+      "location": "tests/test_assembly_workdir.py:test_package_workdir_is_project_local_and_removed_on_success_and_error",
+      "content": "Separate packaging/runtime cleanup regression; not a GAP-04 behavior change."
     }
   ],
-  "method": "Review production Python and golden blueprints for benchmark program, table, field, operation, source-coordinate and status identifiers. Confirm graph traversal and classification use parsed source and evidence, while benchmark values remain in regression fixtures. The warehouse fixture exercises distinct identifiers, values and semantics in isolation. No second end-to-end IBM i application was tested."
+  "method": "Review the production Python and golden audit for benchmark identifiers, table/field names, source-coordinate literals, and value allowlists. Verify SQL origin discovery against complete graph path-state coverage and unresolved-path reporting. Verify prerequisite relationships are inventoried and unsupported shapes remain evidence-linked and unresolved. Confirm application-specific values remain in test fixtures. Generic isolated fixtures provide pattern-level evidence only; no second-application certification is claimed."
 }

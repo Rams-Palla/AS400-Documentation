@@ -19,8 +19,9 @@ def subject(statement):
 
 def sql_origin(flow, guard):
     """Return one SQL origin only when every reaching path agrees."""
-    found = origins(flow, guard)
-    return flow.nodes[found[0]["origin"]["node"]] if len(found) == 1 else None
+    analysis = origins(flow, guard)
+    found = analysis["origins"]
+    return flow.nodes[found[0]["origin"]["node"]] if analysis["coverage"]["complete"] and len(found) == 1 else None
 
 
 def _branch_condition(edge, node):
@@ -59,59 +60,128 @@ def _path_conditions(flow, origin):
 
 
 def origins(flow, guard):
-    """Resolve all nearest SQL statements reaching a diagnostic, retaining branch paths."""
-    found = {}
-    visited = set()
+    """Find reaching SQL definitions on every graph path to a diagnostic.
 
-    def walk(node, reverse_conditions, path):
-        state = node["id"], tuple(reverse_conditions)
-        if state in visited or node["id"] in path:
-            return
-        visited.add(state)
-        predecessors = flow.prior[node["id"]]
-        if not predecessors:
-            return
-        for edge, prior in predecessors:
-            if prior.get("type") in {"return", "failure"}:
-                continue
-            condition = _branch_condition(edge, prior)
-            conditions = reverse_conditions + ([condition] if condition else [])
-            if subject(prior.get("statement")):
-                found.setdefault(prior["id"], {"node": prior, "conditions": set()})["conditions"].add(
-                    tuple(reversed(conditions)))
-            elif STATUS.search(prior.get("condition") or ""):
-                # A preceding SQLCODE/SQLSTATE check reaches this diagnostic only on
-                # its non-handled edge. Its condition is part of the path proof.
-                if edge == "conditional false":
-                    walk(prior, conditions, path | {node["id"]})
-            else:
-                walk(prior, conditions, path | {node["id"]})
+    The finite worklist state is the current node, its latest SQL operation, and
+    the source-derived branch predicates. Revisiting an identical state closes a
+    cycle; hitting the exploration bound or a source-less SQL operation is
+    reported as unresolved. Paths ending before the diagnostic are counted
+    separately and never treated as missing diagnostic origins.
+    """
+    maximum_states = 20000
+    roots = [node for node in flow.nodes.values() if not flow.prior[node["id"]]]
+    # State: current node, latest SQL node, predicates on this route, predicates
+    # at the latest SQL definition. Predicate sets make loop exploration finite.
+    pending = []
+    parent = {}
+    for node in roots:
+        state = (node["id"], None, frozenset(), frozenset())
+        if state not in parent:
+            parent[state] = None
+            pending.append(state)
 
-    walk(guard, [], set())
-    result = []
-    for record in found.values():
-        origin = record["node"]
-        operation, targets = subject(origin["statement"])
-        source = origin.get("source")
-        if not source:
+    def source_path(state):
+        chain = []
+        while state is not None:
+            chain.append(state[0])
+            state = parent.get(state)
+        return list(reversed(chain))
+
+    visited, reaching, terminals, unresolved = set(), {}, {}, []
+    cycle_edges = 0
+    paths_examined = 0
+    while pending:
+        state = pending.pop(0)
+        if state in visited:
             continue
-        paths = _path_conditions(flow, origin)
-        common = set(paths[0]).intersection(*(set(path) for path in paths[1:])) if paths else set()
-        variants = [list(path) for path in paths]
-        guard_paths = sorted(record["conditions"])
-        result.append({"origin": {"node": origin["id"], "operation": operation, "targets": list(targets),
-                                  "path": source["path"], "line": source["line"], "end": source["end"],
-                                  "path_conditions": [condition for condition in paths[0] if condition in common] if paths else [],
-                                  "path_condition_paths": variants},
-                       "diagnostic_path_conditions": [list(path) for path in guard_paths]})
-    return result
+        visited.add(state)
+        paths_examined += 1
+        node_id, latest_sql, conditions, origin_conditions = state
+        node = flow.nodes[node_id]
+        if operation := subject(node.get("statement")):
+            latest_sql, origin_conditions = node_id, conditions
+        if node_id == guard["id"]:
+            reaching[state] = (latest_sql, conditions, origin_conditions, source_path(state))
+            continue
+        successors = flow.next[node_id]
+        if not successors:
+            terminals[state] = (latest_sql, conditions, source_path(state))
+            continue
+        for edge, following in successors:
+            predicate = _branch_condition(edge, node)
+            next_conditions = conditions | ({predicate} if predicate else set())
+            next_state = (following["id"], latest_sql, frozenset(next_conditions), origin_conditions)
+            if next_state in visited:
+                cycle_edges += 1
+                continue
+            if next_state not in parent:
+                if len(parent) >= maximum_states:
+                    unresolved.append({"reason": "Path-state exploration bound reached.",
+                                       "path_nodes": source_path(state), "target": following["id"]})
+                    pending.clear()
+                    break
+                parent[next_state] = state
+                pending.append(next_state)
+
+    if not roots:
+        unresolved.append({"reason": "The workflow graph has no entry node.", "path_nodes": []})
+    by_origin, no_origin, unresolved_paths = {}, [], list(unresolved)
+    paths_with_origin = 0
+    for state, (origin_id, conditions, origin_conditions, nodes) in reaching.items():
+        path_sources = [flow.nodes[ident].get("source") for ident in nodes]
+        coordinates = [{"path": source["path"], "line": source["line"], "end": source["end"]}
+                       for source in path_sources if source]
+        path_record = {"path_conditions": sorted(conditions), "path": coordinates}
+        if origin_id is None:
+            no_origin.append(path_record)
+            continue
+        origin = flow.nodes[origin_id]
+        parsed = subject(origin.get("statement"))
+        source = origin.get("source")
+        if not parsed or not source:
+            unresolved_paths.append({"reason": "A reaching SQL operation lacks a parsed subject or source coordinate.",
+                                     "path_conditions": sorted(conditions), "path": coordinates})
+            continue
+        paths_with_origin += 1
+        operation, targets = parsed
+        record = by_origin.setdefault(origin_id, {"origin": {
+            "node": origin_id, "operation": operation, "targets": list(targets),
+            "path": source["path"], "line": source["line"], "end": source["end"],
+            "path_conditions": [], "path_condition_paths": []},
+            "diagnostic_path_conditions": [], "reaching_paths": []})
+        origin_path = sorted(origin_conditions)
+        if origin_path not in record["origin"]["path_condition_paths"]:
+            record["origin"]["path_condition_paths"].append(origin_path)
+        if sorted(conditions) not in record["diagnostic_path_conditions"]:
+            record["diagnostic_path_conditions"].append(sorted(conditions))
+        record["reaching_paths"].append(path_record)
+
+    result = []
+    for record in by_origin.values():
+        variants = record["origin"]["path_condition_paths"]
+        common = set(variants[0]).intersection(*(set(path) for path in variants[1:])) if variants else set()
+        record["origin"]["path_conditions"] = sorted(common)
+        record["origin"]["path_condition_paths"] = sorted(variants)
+        record["diagnostic_path_conditions"] = sorted(record["diagnostic_path_conditions"])
+        result.append(record)
+    result.sort(key=lambda row: (row["origin"]["path"], row["origin"]["line"], row["origin"]["node"]))
+    complete = bool(reaching) and not no_origin and not unresolved_paths
+    return {"origins": result, "coverage": {
+        "complete": complete, "paths_examined": paths_examined,
+        "reaching_path_states": len(reaching), "paths_with_origin": paths_with_origin,
+        "paths_without_origin": no_origin, "unresolved_paths": unresolved_paths,
+        "excluded_terminating_paths": [{"path_conditions": sorted(conditions), "path": [
+            {"path": flow.nodes[ident]["source"]["path"], "line": flow.nodes[ident]["source"]["line"],
+             "end": flow.nodes[ident]["source"]["end"]}
+            for ident in nodes if flow.nodes[ident].get("source")]} for _, (origin, conditions, nodes) in terminals.items()],
+        "cycle_edges_examined": cycle_edges}}
 
 
-def association_status(unresolved, cross_associated):
+def association_status(unresolved, cross_associated, complete_coverage=True):
     """A full PASS requires complete origins and no contradictory outcome links."""
     if cross_associated:
         return "FAIL"
-    if unresolved:
+    if unresolved or not complete_coverage:
         return "QUALIFIED"
     return "PASS"
 
@@ -172,7 +242,8 @@ def candidates(decision, flows, refs, action_matches, in_range):
             check = guard.get("condition") or ""
             if not STATUS.search(check) or not contains_predicate(wording, check):
                 continue
-            for resolved in origins(flow, guard):
+            analysis = origins(flow, guard)
+            for resolved in analysis["origins"]:
                 scope = resolved["origin"]
                 if operation_names and scope["operation"] not in operation_names:
                     continue

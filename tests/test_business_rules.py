@@ -202,12 +202,111 @@ def test_merged_sql_diagnostic_retains_each_reaching_origin_and_action_path():
              {"source": "guard", "target": "done", "type": "conditional false"}]
     flow = FlowEvidence({"id": "generic-flow", "graph": {"nodes": rows, "transitions": edges}})
     guard = flow.nodes["guard"]
-    found = origins(flow, guard)
+    analysis = origins(flow, guard)
+    found = analysis["origins"]
     assert {row["origin"]["line"] for row in found} == {2, 4}
     branches = {row["origin"]["line"]: row["origin"]["path_conditions"] for row in found}
     assert any("action='OPEN'" in condition for condition in branches[2])
     assert any("action='CLOSE'" in condition for condition in branches[4])
     assert all("AUDITLOG" not in str(row) for row in found)
+    assert analysis["coverage"]["complete"]
+
+
+def test_sql_diagnostic_reports_a_branch_that_bypasses_all_sql():
+    from app.business_rule_evidence import FlowEvidence
+    from app.business_rule_sql import association_status, origins
+
+    def node(ident, line, kind, statement="", condition=None):
+        return {"id": ident, "type": kind, "statement": statement, "condition": condition,
+                "result": None, "source": {"path": "GENERIC/WRITE.RPGLE", "line": line, "end": line}}
+
+    rows = [node("dispatch", 1, "decision", "if action='WRITE'", "action='WRITE'"),
+            node("insert", 2, "activity", "exec sql insert into RECORDS values (:item)"),
+            node("skip", 3, "activity", "status='SKIPPED'"),
+            node("diagnostic", 4, "decision", "if SQLCODE<>0", "SQLCODE<>0")]
+    edges = [{"source": "dispatch", "target": "insert", "type": "conditional true"},
+             {"source": "dispatch", "target": "skip", "type": "conditional false"},
+             {"source": "insert", "target": "diagnostic", "type": "sequential"},
+             {"source": "skip", "target": "diagnostic", "type": "sequential"}]
+    flow = FlowEvidence({"id": "write", "graph": {"nodes": rows, "transitions": edges}})
+    result = origins(flow, flow.nodes["diagnostic"])
+    assert [row["origin"]["line"] for row in result["origins"]] == [2]
+    assert len(result["coverage"]["paths_without_origin"]) == 1
+    assert not result["coverage"]["complete"]
+    assert association_status(False, 0, result["coverage"]["complete"]) == "QUALIFIED"
+
+
+def test_sql_origin_flow_preserves_earlier_definition_on_bypass_and_new_definition_on_other_branch():
+    from app.business_rule_evidence import FlowEvidence
+    from app.business_rule_sql import origins
+
+    def node(ident, line, kind, statement="", condition=None):
+        return {"id": ident, "type": kind, "statement": statement, "condition": condition,
+                "result": None, "source": {"path": "INVENTORY/ROUTE.RPGLE", "line": line, "end": line}}
+
+    rows = [node("first", 1, "activity", "exec sql select FLAG into :flag from PROFILE"),
+            node("choice", 2, "decision", "if route='FAST'", "route='FAST'"),
+            node("second", 3, "activity", "exec sql update INVENTORY set STATE='F'"),
+            node("diagnostic", 4, "decision", "if SQLCODE<>0", "SQLCODE<>0")]
+    edges = [{"source": "first", "target": "choice", "type": "sequential"},
+             {"source": "choice", "target": "second", "type": "conditional true"},
+             {"source": "choice", "target": "diagnostic", "type": "conditional false"},
+             {"source": "second", "target": "diagnostic", "type": "sequential"}]
+    flow = FlowEvidence({"id": "route", "graph": {"nodes": rows, "transitions": edges}})
+    result = origins(flow, flow.nodes["diagnostic"])
+    assert {row["origin"]["line"] for row in result["origins"]} == {1, 3}
+    assert result["coverage"]["complete"]
+    assert any("NOT (route='FAST')" in str(row["diagnostic_path_conditions"])
+               for row in result["origins"] if row["origin"]["line"] == 1)
+
+
+def test_sql_origin_excludes_a_returning_branch_and_prior_handled_error_path():
+    from app.business_rule_evidence import FlowEvidence
+    from app.business_rule_sql import origins
+
+    def node(ident, line, kind, statement="", condition=None):
+        return {"id": ident, "type": kind, "statement": statement, "condition": condition,
+                "result": None, "source": {"path": "GENERIC/IMPORT.RPGLE", "line": line, "end": line}}
+
+    rows = [node("first", 1, "activity", "exec sql select ITEM into :item from QUEUE"),
+            node("handled_check", 2, "decision", "if SQLCODE=100", "SQLCODE=100"),
+            node("handled", 3, "failure", "result='EMPTY'"), node("returned", 4, "return", "return"),
+            node("second", 5, "activity", "exec sql update JOBS set STATE='R'"),
+            node("later_check", 6, "decision", "if SQLCODE<>0", "SQLCODE<>0")]
+    edges = [{"source": "first", "target": "handled_check", "type": "sequential"},
+             {"source": "handled_check", "target": "handled", "type": "conditional true"},
+             {"source": "handled", "target": "returned", "type": "sequential"},
+             {"source": "handled_check", "target": "second", "type": "conditional false"},
+             {"source": "second", "target": "later_check", "type": "sequential"}]
+    flow = FlowEvidence({"id": "import", "graph": {"nodes": rows, "transitions": edges}})
+    result = origins(flow, flow.nodes["later_check"])
+    assert [row["origin"]["line"] for row in result["origins"]] == [5]
+    assert result["coverage"]["complete"]
+    assert result["coverage"]["excluded_terminating_paths"]
+
+
+def test_sql_origin_worklist_converges_on_a_loop_without_claiming_missing_paths_are_covered():
+    from app.business_rule_evidence import FlowEvidence
+    from app.business_rule_sql import origins
+
+    def node(ident, line, kind, statement="", condition=None):
+        return {"id": ident, "type": kind, "statement": statement, "condition": condition,
+                "result": None, "source": {"path": "WAREHOUSE/SCAN.RPGLE", "line": line, "end": line}}
+
+    rows = [node("initial", 1, "activity", "exec sql select ZONE into :zone from BINS"),
+            node("loop", 2, "loop", "dow moreRows", "moreRows"),
+            node("read", 3, "activity", "exec sql select ITEM into :item from STOCK"),
+            node("diagnostic", 4, "decision", "if SQLCODE<>0", "SQLCODE<>0")]
+    edges = [{"source": "initial", "target": "loop", "type": "sequential"},
+             {"source": "loop", "target": "read", "type": "conditional true"},
+             {"source": "read", "target": "loop", "type": "sequential"},
+             {"source": "loop", "target": "diagnostic", "type": "conditional false"}]
+    flow = FlowEvidence({"id": "scan", "graph": {"nodes": rows, "transitions": edges}})
+    result = origins(flow, flow.nodes["diagnostic"])
+    assert {row["origin"]["line"] for row in result["origins"]} == {1, 3}
+    assert result["coverage"]["cycle_edges_examined"] > 0
+    assert result["coverage"]["complete"]
+    assert result["coverage"]["paths_without_origin"] == []
 
 
 def test_sql_validation_never_calls_unresolved_origins_a_full_pass():

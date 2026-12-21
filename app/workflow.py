@@ -2,13 +2,14 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import lru_cache
 from uuid import uuid4
 
 from .agents import local_review, run_agent
 from .assembly import assemble, package
-from .config import AGENT_RUNTIME, MODE
+from .config import AGENT_RUNTIME, MODE, ROOT
 from .direct import DirectModelError, direct_settings
-from .discovery import discover, unpack
+from .discovery import unpack
 from .review import approval_ready, feedback_item, feedback_text
 from .rework import recommend
 from .source_evidence import SourceEvidence
@@ -138,6 +139,55 @@ def get_input(store, run, phase):
     return read_json(store, run["artifacts"][phase]["key"])
 
 
+@lru_cache(maxsize=1)
+def pipeline_code_signature():
+    """Fingerprint production code and versioned prompts without reading secrets."""
+    paths = sorted([*(ROOT / "app").rglob("*.py"), ROOT / "requirements.txt",
+                    *(path for path in (ROOT / "blueprints").rglob("*") if path.is_file())],
+                   key=lambda path: path.relative_to(ROOT).as_posix())
+    return digest(encode([(path.relative_to(ROOT).as_posix(), digest(path.read_bytes())) for path in paths]))
+
+
+def phase_checkpoint_key(project, run, task, agent, discovery, sources, feedback, *, prior=None, section=None):
+    model = run.get("direct_model") if run_agent_runtime(run) == "direct" else None
+    if run_agent_runtime(run) == "direct" and model is None:
+        model = direct_settings()
+    cached_prior = ([{key: value for key, value in row.items() if key != "metrics"} for row in prior]
+                    if isinstance(prior, list) else prior)
+    identity = ["agent-phase-checkpoint-v1", task["phase"], agent, run["source"]["sha256"],
+                digest(encode(discovery)), sources.policy_signature if sources else None,
+                run_agent_runtime(run), MODE, run.get("analysis_input"), model,
+                pipeline_code_signature(), feedback, project["name"], section,
+                digest(encode(cached_prior)) if cached_prior is not None else None,
+                run.get("validation_profile", "existing")]
+    return f'{project["id"]}/phase-cache/agent-v1/{digest(encode(identity))}.json'
+
+
+def run_cached_agent(store, key, run, agent, produce):
+    """Reuse the whole safe agent result when all model and processing inputs match."""
+    if store.exists(key):
+        checkpoint = read_json(store, key)
+        if checkpoint.get("fingerprint") != key.rsplit("/", 1)[-1][:-5]:
+            raise ValueError("Agent checkpoint fingerprint does not match its storage key.")
+        result = checkpoint["result"]
+        metrics = dict(result.get("metrics", {}))
+        avoided = int(metrics.get("requests", 0))
+        metrics.update(requests=0, input_tokens=0, output_tokens=0, estimated_cost=0,
+                       completed_invocation_attempts=0, phase_checkpoint_reused=True,
+                       phase_checkpoint_hits=1, checkpoint_model_requests_avoided=avoided,
+                       checkpoint_origin_run_id=checkpoint.get("run_id"),
+                       checkpoint_origin_revision=checkpoint.get("revision"))
+        result["metrics"] = metrics
+        return result
+    result = produce()
+    checkpoint = {"fingerprint": key.rsplit("/", 1)[-1][:-5], "run_id": run["id"],
+                  "revision": run["revision"], "result": result}
+    store.put(key, encode(checkpoint))
+    result["metrics"] = {**result.get("metrics", {}), "phase_checkpoint_reused": False,
+                          "phase_checkpoint_hits": 0, "checkpoint_model_requests_avoided": 0}
+    return result
+
+
 def execute(store, task, agent=None):
     phase = task["phase"]
     base = phase_key(task)
@@ -152,10 +202,12 @@ def execute(store, task, agent=None):
         check_run_runtime(run)
     discovery = None
     sources = None
+    source_cache_metrics = None
     if phase in {"documentation", "evidence", "assembly"} or phase == "analysis" and agent:
         discovery = get_input(store, run, "discovery")
         if run.get("analysis_input") == "source-v1":
-            sources = SourceEvidence(store.read(run["source"]["key"]), discovery)
+            from .source_cache import load_source_evidence
+            sources, source_cache_metrics = load_source_evidence(store, task["project_id"], run["source"], discovery)
     started = time.monotonic()
     cache = (store, f'{task["project_id"]}/analysis-cache')
     feedback = "\n".join(text for phase_name, text in run["feedback"].items()
@@ -167,10 +219,17 @@ def execute(store, task, agent=None):
         contents = unpack(store.read(run["source"]["key"]))
         result = {"source": run["source"], "validated_files": len(contents)}
     elif phase == "discovery":
-        result = discover(store.read(run["source"]["key"]))
+        from .source_cache import ensure_source_cache, load_discovery
+        result, archive, discovery_cache = load_discovery(store, task["project_id"], run["source"])
+        source_cache = ensure_source_cache(store, task["project_id"], run["source"], result, archive)
+        runtime = {"discovery_checkpoint": discovery_cache, "source_file_cache": source_cache}
         record("discovery.files", len(result["inventory"]))
     elif phase == "analysis" and agent:
-        result = run_agent(agent, discovery, [], feedback, cache, sources)
+        checkpoint_key = phase_checkpoint_key(project, run, task, agent, discovery, sources, feedback)
+        result = run_cached_agent(store, checkpoint_key, run, agent,
+                                  lambda: run_agent(agent, discovery, [], feedback, cache, sources))
+        if source_cache_metrics:
+            result["metrics"]["source_file_cache"] = source_cache_metrics
         runtime = result["metrics"]
     elif phase == "analysis":
         result = {name: read_json(store, base + f"/{name}-data.json")
@@ -204,8 +263,15 @@ def execute(store, task, agent=None):
                 result = refine_material_documentation(discovery, preceding, feedback, cache, sources,
                                                        run["revision"], preserved)
             else:
-                result = run_agent("A3", discovery, inputs, feedback, cache, sources,
-                                   section=selected["section"] if selected else None, application_scope=project["name"])
+                selected_section = selected["section"] if selected else None
+                checkpoint_key = phase_checkpoint_key(project, run, task, "A3", discovery, sources, feedback,
+                                                      prior=inputs, section=selected_section)
+                result = run_cached_agent(
+                    store, checkpoint_key, run, "A3",
+                    lambda: run_agent("A3", discovery, inputs, feedback, cache, sources,
+                                      section=selected_section, application_scope=project["name"]))
+                if source_cache_metrics:
+                    result["metrics"]["source_file_cache"] = source_cache_metrics
             if selected and not (material or calculations or operations or narratives):
                 fresh_claims = result["claims"]
                 ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}

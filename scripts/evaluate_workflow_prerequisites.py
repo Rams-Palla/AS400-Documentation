@@ -1,6 +1,7 @@
 """Compare the published caller-check contract and preserved artifacts with the CLMAPP baseline."""
 import argparse
 import json
+import re
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -30,7 +31,12 @@ def caller_errors(workflows):
         actual_claim = tuple(claim.get(k) for k in (
             "action", "applies", "existence_required", "version_match_required", "required_state", "state_result",
             "required_state_value"))
-        if actual_auth != expected_auth or auth.get("canonical_source", {}).get("line") != 54:
+        caller_path, caller_line = auth.get("caller_path"), auth.get("caller_line")
+        if (actual_auth != expected_auth or auth.get("canonical_source", {}).get("line") != 54
+                or auth.get("canonical_source", {}).get("path") != caller_path or caller_line != 54
+                or not auth.get("target_path") or auth.get("relationship_role") != "authorization dependency"
+                or not any(ref.get("path") == caller_path and ref.get("line") == caller_line
+                           for ref in auth.get("sources", []))):
             errors.append(f"{workflow['title']}: incorrect authorization checks")
         if actual_claim != expected_claim or not {55, 56, 57, 59, 60, 61} <= {s["line"] for s in claim.get("sources", [])}:
             errors.append(f"{workflow['title']}: incorrect caller claim checks")
@@ -57,15 +63,22 @@ def compare(baseline, revised):
     report = read(revised, "workflow-prerequisite-validation")
     site = read(revised, "site-model")
     documented = {row["path"]: row["source"] for row in site["files"]}
+    source_lines = {row["path"]: {int(line) for line in re.findall(
+        rb'id="L(\d+)"', revised.read(row["source"]))} for row in site["files"]
+        if row.get("source") in revised.namelist()}
     projection = {"preconditions": {w["id"]: [r for r in w["preconditions"] if r.get("kind") in {"authorization", "claim"}]
                                     for w in after},
                   "shared": {w["id"]: w["shared_preconditions"] for w in after if w["shared_preconditions"]},
                   "invocation": {w["id"]: w["invocation_context"] for w in after if w["invocation_context"]}}
     projection["preconditions"] = {k: rows for k, rows in projection["preconditions"].items() if rows}
+    projection["recognition"] = report.get("recognition", {"status": "NOT OBSERVED", "counts": {
+        "source_discovered": 0, "recognized": 0, "partially_recognized": 0, "unresolved": 0}, "records": []})
     html_result = validate_publication(projection, after, site["functional_workflows"],
                                        {p: revised.read(p) if p.endswith(".html") and p.startswith("workflow_") else b""
                                         for p in revised.namelist()},
-                                       lambda path, line: f"{documented[path]}#L{line}" if documented.get(path) else None)
+                                       lambda path, line: f"{documented[path]}#L{line}"
+                                       if line in source_lines.get(path, set()) and documented.get(path) else None,
+                                       source_lines=source_lines)
     errors = caller_errors(after) + html_result["errors"]
     orchestration = [d for w in after for d in w["shared_preconditions"] if "claim_control" in d]
     auth = [d for w in after for d in w["shared_preconditions"] if "financial_actions" in d]
@@ -75,15 +88,39 @@ def compare(baseline, revised):
         errors.append("Shared orchestration and Authorize Action source coverage")
     batch = next(w for w in after if w["path"].endswith("/CLMNIGHT.CLLE"))
     errors += invocation_errors(batch)
-    counts = {"workflows": 30, "narratives": 30, "diagrams": 48, "nodes": 770, "transitions": 933,
-              "caller_authorization": 12, "caller_claim_checks": 11, "caller_claim_exceptions": 1, "invocation_contexts": 1}
-    if report["status"] != "PASS" or report["counts"] != counts or html_result != report:
+    counts = report["counts"]
+    established_counts = {"workflows": 30, "narratives": 30, "diagrams": 48, "nodes": 770, "transitions": 933,
+                          "caller_authorization": 12, "caller_claim_checks": 11, "caller_claim_exceptions": 1,
+                          "invocation_contexts": 1}
+    recognition_counts = {key: counts.get(key) for key in (
+        "prerequisite_relationships", "prerequisites_recognized", "prerequisites_partially_recognized",
+        "prerequisites_unresolved")}
+    recognition_is_consistent = (
+        all(isinstance(value, int) and value >= 0 for value in recognition_counts.values())
+        and recognition_counts["prerequisite_relationships"] == sum(
+            recognition_counts[key] for key in ("prerequisites_recognized", "prerequisites_partially_recognized",
+                                                 "prerequisites_unresolved")))
+    if (report["status"] != "PASS" or any(counts.get(key) != value for key, value in established_counts.items())
+            or not recognition_is_consistent or html_result != report):
         errors.append("Dedicated prerequisite validation report")
-    graphs = ("graph", "dispatch", "transaction", "prerequisites", "path", "operation", "module")
+    graphs = ("graph", "dispatch", "transaction", "path", "operation", "module")
     old_by_id = {w["id"]: w for w in before}
     if old_by_id.keys() != {w["id"] for w in after} or any(
             any(w[field] != old_by_id[w["id"]][field] for field in graphs) for w in after):
         errors.append("Workflow graph or relationship changed")
+    def relationship_signature(row):
+        caller_path = row.get("caller_path", row.get("caller"))
+        caller_line = row.get("caller_line", row.get("line"))
+        target_path = row.get("target_path", row.get("path"))
+        condition = row.get("condition")
+        return (caller_path, caller_line, target_path, condition,
+                row.get("condition_path", caller_path if condition else None), row.get("condition_line"),
+                row.get("relationship_role", row.get("role")), row.get("basis"))
+    if old_by_id.keys() == {w["id"] for w in after} and any(
+            sorted(relationship_signature(item) for item in w.get("prerequisites", [])) !=
+            sorted(relationship_signature(item) for item in old_by_id[w["id"]].get("prerequisites", []))
+            for w in after):
+        errors.append("Prerequisite relationship caller/target semantics changed")
     for w in after:
         prior = old_by_id.get(w["id"], {}).get("narrative", {})
         if any(w["narrative"].get(k) != prior.get(k) for k in ("stages", "outcomes", "transactions", "graph_sha256")):

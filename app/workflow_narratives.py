@@ -12,6 +12,7 @@ SCHEDULE = re.compile(r"\b(?:ad[ -]hoc|as scheduled|scheduled (?:execution|run|j
                       r"every (?:night|day|week|\d+ (?:hours?|minutes?))|\d{1,2}:\d{2}\s*(?:am|pm))\b", re.I)
 WRITE = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO)\s+([\w.$@#/]+)", re.I)
 SUBMIT = re.compile(r"^SBMJOB\b", re.I)
+REJECTION_RECEIPT = re.compile(r"\breject(?:ion|ed) receipt\b", re.I)
 
 
 class CitedText(BaseModel):
@@ -113,7 +114,9 @@ def narrative_context(workflow, accepted, shared):
     return {"workflow": workflow["id"], "title": workflow["title"], "member": workflow["path"],
             "purpose": workflow["purpose"], "trigger_candidate": workflow["triggers"], "outcome_candidate": workflow["outcome"],
             "limitations": workflow["limitations"], "dispatch_conditions": [row["condition"] for row in workflow["dispatch"]],
-            "caller_prerequisites": [{"member": row["path"], "role": row["role"], "line": row["line"]}
+            "caller_prerequisites": [{"caller_member": row["caller_path"], "call_site_line": row["caller_line"],
+                                       "target_member": row["target_path"], "role": row["relationship_role"],
+                                       "condition": row.get("condition"), "condition_line": row.get("condition_line")}
                                      for row in workflow["prerequisites"]],
             "caller_transactions": [{"path": row["path"], "dispatch_line": row["line"],
                                       "context": shared.get(row["workflow"], [])}
@@ -147,7 +150,8 @@ def validate_narrative(workflow, narrative):
         errors.append("A stage title repeats a technical source statement.")
     if len(narrative["stages"]) > 7 or not narrative["outcomes"] or not all(text.strip() for text in texts):
         errors.append("Required functional descriptions are empty or fragmented.")
-    caller_evidence = {(row["caller"], row["line"]) for row in [*workflow["prerequisites"], *workflow["dispatch"]]}
+    caller_evidence = {(row["caller_path"], row["caller_line"]) for row in workflow["prerequisites"]}
+    caller_evidence.update((row["caller"], row["line"]) for row in workflow["dispatch"])
     if any((not row["steps"] and not row.get("caller_sources")) or not set(row["steps"]) <= steps.keys()
            or any((ref["path"], ref["line"]) not in caller_evidence for ref in row.get("caller_sources", []))
            for row in sections):
@@ -181,7 +185,7 @@ def validate_narrative(workflow, narrative):
         errors.append(f"The narrative omits source result codes: {missing}.")
     for outcome in narrative["outcomes"]:
         text = asserted_outcome_text(outcome["text"])
-        if re.search(r"\breject(?:ion|ed) (?:CRECEIPT|receipt)\b", text, re.I):
+        if REJECTION_RECEIPT.search(text):
             terminal = [code for code in facts["early_results"] if code.upper() != "SQLERROR" and
                         re.search(rf"\b{re.escape(code)}\b", text, re.I)]
             if terminal:
@@ -203,7 +207,8 @@ def prepare_narrative(workflow, narrative):
         if not row["steps"] or (row["owner"] == "caller" and not caller_support):
             continue
         if row["owner"] == "caller":
-            sources = {item["line"]: item["caller"] for item in [*workflow["dispatch"], *workflow["prerequisites"]]}
+            sources = {item["line"]: item["caller"] for item in workflow["dispatch"]}
+            sources.update({item["caller_line"]: item["caller_path"] for item in workflow["prerequisites"]})
             external = [step for step in row["steps"] if step in sources]
             row = {**row, "steps": [step for step in row["steps"] if step not in external],
                    "caller_sources": [{"path": sources[line], "line": line} for line in dict.fromkeys(external)]}

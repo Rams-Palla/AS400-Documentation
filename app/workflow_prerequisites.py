@@ -111,7 +111,7 @@ def authorization(by_action, caller, authorizer, link):
         return None
     financial_actions = [code for code in action_codes if True in possible(boolean_shape(policy["condition"]), (selector, code))]
     approval_actions = [code for code in financial_actions if True in possible(boolean_shape(limit["condition"]), (selector, code))]
-    call = next((n for n in source_nodes(caller) if n["source"]["line"] == link["line"] and any(
+    call = next((n for n in source_nodes(caller) if n["source"]["line"] == link["caller_line"] and any(
         item["target"] == authorizer["path"] for item in n.get("invocations", []))), None)
     if not call:
         return None
@@ -137,6 +137,52 @@ def authorization(by_action, caller, authorizer, link):
                          max(c["source"]["end"] for c in checks)]),
     }
     return details, call
+
+
+# Keep recognizers as an explicit registry so a new source-supported pattern can
+# be added without making one application's authorization layout universal.
+AUTHORIZATION_RECOGNIZERS = (("paired actor lookup with action and amount guards", authorization),)
+
+
+def _recognition_record(workflow, link, implementations):
+    caller_path, caller_line = link["caller_path"], link["caller_line"]
+    target_path = link["target_path"]
+    target = implementations.get(target_path)
+    observations = []
+    if target and target.get("graph"):
+        nodes = source_nodes(target)
+        checks = result_checks(nodes)
+        observations = [{"condition": row["condition"], "result": row["result"], "source": row["source"]}
+                        for row in checks]
+    evidence = [*link.get("evidence", []), *refs([row for row in source_nodes(target)
+                                                  if row.get("condition") or row.get("result")] if target else [])]
+    if link.get("condition") and link.get("condition_line"):
+        evidence.append({"path": link["condition_path"], "line": link["condition_line"], "role": "condition"})
+    evidence_by_location = {(ref["path"], ref["line"]): ref for ref in evidence}
+    return {"id": f'{workflow["id"]}:prerequisite:{caller_line}:{target_path}',
+            "caller_workflow": workflow["id"], "relationship_role": link["relationship_role"],
+            "caller_path": caller_path, "caller_line": caller_line, "target_path": target_path,
+            "condition": link.get("condition"), "condition_path": link.get("condition_path"),
+            "condition_line": link.get("condition_line"), "status": "unresolved", "recognized_patterns": [],
+            "observed_guards_and_results": observations, "evidence": list(evidence_by_location.values()),
+            "reason": ("The source-discovered prerequisite relationship is recorded, but no registered "
+                       "recognizer has yet interpreted its control pattern.")}
+
+
+def prerequisite_recognition(workflows):
+    """Inventory source-linked authorization/validation relationships, including gaps."""
+    implementations = {w["path"]: w for w in workflows if w.get("graph")}
+    records, indexed = [], {}
+    for workflow in workflows:
+        for link in workflow.get("prerequisites", []):
+            if link.get("relationship_role") not in {"authorization dependency", "supporting validation"}:
+                continue
+            record = _recognition_record(workflow, link, implementations)
+            key = (link["caller_path"], link["target_path"], link["caller_line"], link["relationship_role"])
+            if key not in indexed:
+                indexed[key] = record
+                records.append(record)
+    return records, indexed
 
 
 def record_controls(caller, call, dispatches, selector):
@@ -167,21 +213,25 @@ def record_controls(caller, call, dispatches, selector):
 def project_preconditions(workflows, snapshot):
     shared = {w["path"]: w for w in workflows if not w["operation"] and w["graph"]}
     implementations = {w["path"]: w for w in workflows if w["graph"]}
+    recognition_records, recognition_index = prerequisite_recognition(workflows)
     groups = defaultdict(dict)
     for workflow in workflows:
         for link in workflow["prerequisites"]:
-            if link["role"] != "authorization dependency" or not workflow["graph"]:
+            if link["relationship_role"] != "authorization dependency" or not workflow["graph"]:
                 continue
-            dispatches = [d for d in workflow["dispatch"] if d["caller"] == link["caller"]]
+            dispatches = [d for d in workflow["dispatch"] if d["caller"] == link["caller_path"]]
             if len(dispatches) == 1 and (action := action_value(dispatches[0]["condition"])):
-                groups[link["caller"], link["path"], link["line"]][action] = (workflow, link, dispatches[0])
+                groups[link["caller_path"], link["target_path"], link["caller_line"]][action] = (workflow, link, dispatches[0])
     projected, definitions = {}, defaultdict(list)
     for (source, target, line), actions in groups.items():
         caller, authorizer = shared.get(source), implementations.get(target)
+        link = next(iter(actions.values()))[1]
+        recognition = recognition_index.get((source, target, line, link["relationship_role"]))
         if not caller or not authorizer:
+            if recognition:
+                recognition["reason"] = "The relationship was discovered, but its caller or target workflow graph is unavailable."
             continue
         selector = next(iter(actions))[0]
-        _, link, _ = next(iter(actions.values()))
         for workflow in workflows:
             if not workflow["operation"] or not workflow["graph"]:
                 continue
@@ -190,11 +240,35 @@ def project_preconditions(workflows, snapshot):
                     action = action_value(dispatch["condition"])
                     if action and action[0] == selector:
                         actions.setdefault(action, (workflow, link, dispatch))
-        auth = authorization(actions, caller, authorizer, link)
+        auth = None
+        matched_pattern = None
+        for pattern_name, recognizer in AUTHORIZATION_RECOGNIZERS:
+            if auth := recognizer(actions, caller, authorizer, link):
+                matched_pattern = pattern_name
+                break
         if not auth:
+            if recognition:
+                recognition["reason"] = (
+                    "The caller-to-shared-program relationship and source guards are present, but none of the "
+                    "registered authorization recognizers matched. The guards and assigned results are retained "
+                    "in observed_guards_and_results; no prerequisite meaning was inferred.")
             continue
         policy, call = auth
         claim = record_controls(caller, call, [d["line"] for _, _, d in actions.values()], selector)
+        if recognition:
+            recognition["status"] = "recognized" if claim else "partially recognized"
+            recognition["recognized_patterns"] = [matched_pattern]
+            if claim:
+                recognition["recognized_patterns"].append("caller record existence, comparison, and state checks")
+                recognition["reason"] = "The linked authorization pattern and caller-side record checks were reconstructed from source."
+            else:
+                recognition["reason"] = (
+                    "The shared authorization guards were reconstructed, but caller-side record validation did not "
+                    "match a registered pattern. The partial recognition is source-linked; record prerequisites remain unresolved.")
+            evidence_by_location = {}
+            for reference in [*recognition["evidence"], *policy.get("sources", []), *refs([call])]:
+                evidence_by_location.setdefault((reference["path"], reference["line"]), reference)
+            recognition["evidence"] = list(evidence_by_location.values())
         if claim:
             skips = [action[1].strip("'") for action in actions
                      if possible(boolean_shape(claim["condition"]), action) == {False}]
@@ -234,12 +308,18 @@ def project_preconditions(workflows, snapshot):
                    if approval else "The additional amount-limit and lookup checks apply only to "
                    + ", ".join(policy["additional_approval_actions"]) + f", so {code} skips it."))
             call_ref = {"path": source, "line": line}
+            evidence_refs = list(dict.fromkeys((ref["path"], ref["line"]) for ref in [call_ref, *policy["sources"]]))
+            evidence_refs = [{"path": path, "line": source_line} for path, source_line in evidence_refs]
             base = {"owner": "caller", "steps": [], "caller_sources": [call_ref], "action": code,
                     "orchestration": f'{caller["id"]}.html#{caller_id}'}
             rows = [{**base, "id": workflow["id"] + "_authorization", "kind": "authorization",
                      "text": authorization_text, "active_actor_required": True, "financial_required": finance,
                      "additional_approval_applicable": approval, "canonical_source": call_ref,
-                    "authorization": f'{authorizer["id"]}.html#{auth_id}', "sources": [call_ref]}]
+                     "caller_path": source, "caller_line": line, "target_path": target,
+                     "condition": link.get("condition"), "condition_path": link.get("condition_path"),
+                     "condition_line": link.get("condition_line"), "relationship_role": link["relationship_role"],
+                     "evidence": evidence_refs, "authorization": f'{authorizer["id"]}.html#{auth_id}',
+                     "sources": evidence_refs}]
             if claim:
                 applies = True in possible(boolean_shape(claim["condition"]), action)
                 if not applies:
@@ -264,7 +344,17 @@ def project_preconditions(workflows, snapshot):
                              "caller_sources": [{"path": source, "line": dispatch["line"]}],
                              "sources": claim["sources"]})
             projected[workflow["id"]] = rows
-    return {"preconditions": projected, "shared": dict(definitions), "invocation": invocation_context(shared, snapshot)}
+    recognized = sum(row["status"] == "recognized" for row in recognition_records)
+    partial = sum(row["status"] == "partially recognized" for row in recognition_records)
+    unresolved = sum(row["status"] == "unresolved" for row in recognition_records)
+    recognition_status = ("NOT OBSERVED" if not recognition_records else
+                          "QUALIFIED" if unresolved or partial else "PASS")
+    return {"preconditions": projected, "shared": dict(definitions),
+            "invocation": invocation_context(shared, snapshot),
+            "recognition": {"status": recognition_status,
+                            "counts": {"source_discovered": len(recognition_records), "recognized": recognized,
+                                       "partially_recognized": partial, "unresolved": unresolved},
+                            "records": recognition_records}}
 
 
 SUBMISSION = re.compile(r"\bSBMJOB\s+CMD\((CALL\s+PGM\([\w/$#@]+\))\).*\bJOBQ\(([\w/$#@]+)\)", re.I)
@@ -330,7 +420,7 @@ def publication(workflow, narrative, projection):
             "shared_preconditions": projection["shared"].get(ident, [])}
 
 
-def validate_publication(projection, contracts, site_workflows, assets, citation):
+def validate_publication(projection, contracts, site_workflows, assets, citation, source_lines=None):
     """Validate the finished output, including text and links as parsed from the HTML."""
     from html.parser import HTMLParser
 
@@ -362,7 +452,72 @@ def validate_publication(projection, contracts, site_workflows, assets, citation
     indexed = {row["id"]: row for row in site_workflows}
     html = {w["page"]: EvidenceHTML(assets.get(w["page"], b"")) for w in contracts}
     expected_workflows = set(projection["preconditions"]) | set(projection["invocation"]) | set(projection["shared"])
-    errors = []
+    errors, coordinate_errors = [], []
+    coordinate_refs_checked = 0
+    coordinate_paths_checked = set()
+    source_lines = source_lines or {}
+
+    def check_reference(reference, label):
+        nonlocal coordinate_refs_checked
+        path, line = reference.get("path"), reference.get("line")
+        end = reference.get("end", line)
+        if (not path or not isinstance(line, int) or isinstance(line, bool)
+                or not isinstance(end, int) or isinstance(end, bool) or end < line):
+            message = f"{label}: malformed source coordinate"
+            errors.append(message); coordinate_errors.append(message)
+            return
+        coordinate_refs_checked += 1
+        coordinate_paths_checked.add(path)
+        if path not in source_lines:
+            message = f"{label}: source path is absent from inventory ({path})"
+            errors.append(message); coordinate_errors.append(message)
+        elif line not in source_lines[path]:
+            message = f"{label}: line {line} is outside source member {path}"
+            errors.append(message); coordinate_errors.append(message)
+        if path in source_lines and end not in source_lines[path]:
+            message = f"{label}: end line {end} is outside source member {path}"
+            errors.append(message); coordinate_errors.append(message)
+        if citation(path, line) is None:
+            message = f"{label}: source citation is unavailable for {path}:{line}"
+            errors.append(message); coordinate_errors.append(message)
+
+    relationship_groups = defaultdict(list)
+    for workflow in contracts:
+        for relation in workflow.get("prerequisites", []):
+            role = relation.get("relationship_role")
+            caller_path, caller_line = relation.get("caller_path"), relation.get("caller_line")
+            target_path = relation.get("target_path")
+            if not caller_path or not target_path or not role:
+                message = f'{workflow["id"]}: prerequisite lacks explicit caller/target coordinates or role'
+                errors.append(message); coordinate_errors.append(message)
+                continue
+            check_reference({"path": caller_path, "line": caller_line}, f'{workflow["id"]}: caller')
+            if target_path not in source_lines:
+                message = f'{workflow["id"]}: target path is absent from source inventory ({target_path})'
+                errors.append(message); coordinate_errors.append(message)
+            if relation.get("target_line") is not None:
+                check_reference({"path": target_path, "line": relation["target_line"]}, f'{workflow["id"]}: target')
+            condition = relation.get("condition")
+            condition_path, condition_line = relation.get("condition_path"), relation.get("condition_line")
+            if condition is not None:
+                check_reference({"path": condition_path, "line": condition_line}, f'{workflow["id"]}: condition')
+            for reference in relation.get("evidence", []):
+                check_reference(reference, f'{workflow["id"]}: relationship evidence')
+                if reference.get("role") in {"caller invocation", "caller call site"} and (
+                        reference.get("path"), reference.get("line")) != (caller_path, caller_line):
+                    message = f'{workflow["id"]}: caller evidence is bound to a different source member or line'
+                    errors.append(message); coordinate_errors.append(message)
+            if not any(ref.get("path") == caller_path and ref.get("line") == caller_line
+                       for ref in relation.get("evidence", [])):
+                message = f'{workflow["id"]}: caller evidence does not identify the caller member and line'
+                errors.append(message); coordinate_errors.append(message)
+            signature = (caller_path, caller_line, target_path, condition, condition_path,
+                         condition_line, role, relation.get("basis"))
+            relationship_groups[(caller_path, caller_line, target_path, role)].append(signature)
+    for key, signatures in relationship_groups.items():
+        if any(signature != signatures[0] for signature in signatures[1:]):
+            message = f"Shared prerequisite metadata differs across workflows for {key}"
+            errors.append(message); coordinate_errors.append(message)
     if len(indexed) != len(contracts) or not expected_workflows <= indexed.keys():
         errors.append("Workflow identity coverage")
 
@@ -394,8 +549,11 @@ def validate_publication(projection, contracts, site_workflows, assets, citation
         if expected and [row for row in rows if row["owner"] == "caller"] != expected:
             errors.append(f"{ident}: caller applicability and authorization coverage")
         if expected and any(row["kind"] == "authorization" and not any(
-                raw["role"] == "authorization dependency"
-                and (raw["caller"], raw["line"]) == (row["canonical_source"]["path"], row["canonical_source"]["line"])
+                raw["relationship_role"] == "authorization dependency"
+                and (raw["caller_path"], raw["caller_line"], raw["target_path"], raw.get("condition"),
+                     raw.get("condition_path"), raw.get("condition_line"))
+                == (row.get("caller_path"), row.get("caller_line"), row.get("target_path"), row.get("condition"),
+                    row.get("condition_path"), row.get("condition_line"))
                 for raw in workflow["prerequisites"]) for row in expected):
             errors.append(f"{ident}: missing canonical caller relationship")
         if shared != projection["shared"].get(ident, []) or context != projection["invocation"].get(ident):
@@ -412,6 +570,15 @@ def validate_publication(projection, contracts, site_workflows, assets, citation
         elif ident in expected_workflows:
             errors.append(f"{ident}: missing narrative")
         for row in rows:
+            for reference in row.get("sources", []):
+                check_reference(reference, f'{row["id"]}: canonical evidence')
+            if row.get("kind") == "authorization":
+                if row.get("caller_path") != row.get("canonical_source", {}).get("path") or row.get("caller_line") != row.get("canonical_source", {}).get("line"):
+                    message = f'{row["id"]}: caller line is not bound to caller_path'
+                    errors.append(message); coordinate_errors.append(message)
+                if row.get("condition") and row.get("condition_path") not in source_lines:
+                    message = f'{row["id"]}: condition path is absent from source inventory'
+                    errors.append(message); coordinate_errors.append(message)
             if row["owner"] == "local" and (not any(
                 steps[step]["type"] == "decision" for step in row["steps"] if step in steps) or
                 re.search(r"\b(operator|scheduler|invocation)\b", row["text"], re.I)):
@@ -419,8 +586,13 @@ def validate_publication(projection, contracts, site_workflows, assets, citation
             verify_page(page, row, f'{row["owner"].capitalize()} · {row["text"]}',
                         [row[key] for key in ("orchestration", "authorization") if row.get(key)])
         for row in shared:
+            for reference in row.get("sources", []):
+                check_reference(reference, f'{row["id"]}: shared prerequisite evidence')
             verify_page(page, row, row["text"], [row["authorization"]] if row.get("authorization") else [])
         if context:
+            for key in ("direct", "submission", "scheduler"):
+                for reference in context[key].get("sources", []):
+                    check_reference(reference, f'{ident}: {key} invocation evidence')
             if narrative.get("trigger") != context["text"] or workflow["triggers"] != [context["text"]]:
                 errors.append(f"{ident}: invocation context is inconsistent with the trigger")
             if re.search(r"\b(?:typically|scheduled|nightly|operator)\b", narrative.get("trigger", ""), re.I):
@@ -428,6 +600,18 @@ def validate_publication(projection, contracts, site_workflows, assets, citation
             verify_page(page, {"id": ident + "_invocation", "sources": [
                 ref for key in ("direct", "submission", "scheduler") for ref in context[key]["sources"]]},
                 context["text"], [context["submission"]["workflow"] + ".html"])
+    recognition = projection.get("recognition", {"status": "NOT OBSERVED", "counts": {
+        "source_discovered": 0, "recognized": 0, "partially_recognized": 0, "unresolved": 0}, "records": []})
+    for record in recognition.get("records", []):
+        for reference in record.get("evidence", []):
+            check_reference(reference, f'{record["id"]}: recognition evidence')
+            caller_page = indexed.get(record.get("caller_workflow"), {}).get("page")
+            target = citation(reference.get("path"), reference.get("line"))
+            if caller_page in html and target not in html[caller_page].links:
+                errors.append(f'{record["id"]}: recognition evidence link is absent from caller workflow page')
+        for observed in record.get("observed_guards_and_results", []):
+            if observed.get("source"):
+                check_reference(observed["source"], f'{record["id"]}: observed guard')
     counts = {"workflows": len(contracts), "narratives": sum(bool(w.get("narrative")) for w in contracts),
               "diagrams": sum(name.endswith(".dot") and name.startswith("workflow_") for name in assets),
               "nodes": sum(len((w["graph"] or {}).get("nodes", [])) for w in contracts),
@@ -436,5 +620,16 @@ def validate_publication(projection, contracts, site_workflows, assets, citation
                                           for rows in projection["preconditions"].values()),
               "caller_claim_checks": sum(r.get("applies", False) for rows in projection["preconditions"].values() for r in rows),
               "caller_claim_exceptions": sum(r.get("applies") is False for rows in projection["preconditions"].values() for r in rows),
-              "invocation_contexts": len(projection["invocation"])}
-    return {"status": "FAIL" if errors else "PASS", "counts": counts, "errors": errors}
+              "invocation_contexts": len(projection["invocation"]),
+              "prerequisite_relationships": recognition["counts"]["source_discovered"],
+              "prerequisites_recognized": recognition["counts"]["recognized"],
+              "prerequisites_partially_recognized": recognition["counts"]["partially_recognized"],
+              "prerequisites_unresolved": recognition["counts"]["unresolved"]}
+    coordinate_validation = {"status": "FAIL" if coordinate_errors else "PASS",
+                             "references_checked": coordinate_refs_checked,
+                             "source_paths_checked": len(coordinate_paths_checked),
+                             "shared_relationship_groups": len(relationship_groups),
+                             "shared_relationship_references": sum(map(len, relationship_groups.values())),
+                             "errors": coordinate_errors}
+    return {"status": "FAIL" if errors else "PASS", "counts": counts, "errors": errors,
+            "recognition": recognition, "source_coordinate_validation": coordinate_validation}

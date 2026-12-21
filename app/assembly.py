@@ -638,6 +638,15 @@ def package(doc, snapshot=None):
 
     assets = {}
     members, runbook, _ = build_reference(doc, snapshot)
+    from .dsi import build_dsi, structure_graph
+    dsi = build_dsi(doc, members, snapshot) if snapshot is not None else {
+        "data_structure_catalog": {"schema": "dsi-01/v1", "structures": []},
+        "interface_catalog": {"schema": "dsi-01/v1", "interfaces": []},
+        "field_lineage": {"schema": "dsi-01/v1", "mappings": []},
+        "data_relationship_validation": {"schema": "dsi-01/v1", "status": "NOT VALIDATED", "issues": [],
+                                         "relationships": [], "counts": {}}}
+    doc.update(dsi)
+    doc["quality"]["dsi_01"] = dsi["data_relationship_validation"]
     sources = {}
     if snapshot is not None:
         for path, member in snapshot.paths.items():
@@ -714,6 +723,17 @@ def package(doc, snapshot=None):
                 run_renderer([dot, "-Tsvg", name, "-o", f"{section}.svg"], temp)
                 assets[f"{section}.svg"] = (temp / f"{section}.svg").read_bytes()
                 graph_names.add(section)
+        dsi_graph = structure_graph(doc, dsi)
+        for node in dsi_graph["nodes"]:
+            node["url"] = f'{file_key(node["path"])}.html' if node["path"] in members else None
+        if dsi_graph["connections"]:
+            doc["relationship_views"]["data_structures"] = dsi_graph
+            assets["data-structures.dot"] = dot_source(dsi_graph).encode()
+            if dot:
+                (temp / "data-structures.dot").write_bytes(assets["data-structures.dot"])
+                run_renderer([dot, "-Tsvg", "data-structures.dot", "-o", "data-structures.svg"], temp)
+                assets["data-structures.svg"] = (temp / "data-structures.svg").read_bytes()
+                graph_names.add("data-structures")
         if {claim["id"] for section in doc["sections"] for claim in section["claims"]} != {
                 trace["claim_id"] for trace in doc["traceability"]}:
             raise ValueError("Documentation claims and traceability records do not reconcile.")
@@ -727,6 +747,10 @@ def package(doc, snapshot=None):
         if "source_coverage_ledger" in doc:
             assets["source-coverage-ledger.json"] = encode(doc["source_coverage_ledger"])
             assets["member-coverage-ledger.json"] = encode(doc["member_coverage"])
+        assets["data-structure-catalog.json"] = encode(doc["data_structure_catalog"])
+        assets["interface-catalog.json"] = encode(doc["interface_catalog"])
+        assets["field-lineage.json"] = encode(doc["field_lineage"])
+        assets["data-relationship-validation.json"] = encode(doc["data_relationship_validation"])
         assets["documentation.schema.json"] = (ROOT / "blueprints/golden/schema.json").read_bytes()
         assets["dependency-reconciliation.json"] = encode({
             "counts": dict(Counter(row["resolution"] for row in doc["edges"])),

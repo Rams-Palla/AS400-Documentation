@@ -89,12 +89,23 @@ def workflow_behavior(bundle):
     """Ignore regenerated descriptive text while checking the published workflow contract."""
     rules = read(bundle, "workflow-contracts")
     behavior = []
+    def relation_signature(item):
+        caller_path = item.get("caller_path", item.get("caller"))
+        caller_line = item.get("caller_line", item.get("line"))
+        target_path = item.get("target_path", item.get("path"))
+        condition = item.get("condition")
+        return (caller_path, caller_line, target_path, condition,
+                item.get("condition_path", caller_path if condition else None), item.get("condition_line"),
+                item.get("relationship_role", item.get("role")), item.get("basis"))
     for row in rules["workflows"]:
         row = dict(row)
+        row["prerequisites"] = sorted((relation_signature(item) for item in row.get("prerequisites", [])), key=str)
         note = dict(row.pop("narrative", {}))
         for key in ("trigger", "prerequisites"):
             note.pop(key, None)
-        preconditions = [{k: v for k, v in p.items() if k not in {"text"}} for p in row.pop("preconditions", [])]
+        preconditions = [{k: v for k, v in p.items() if k not in {
+            "text", "sources", "evidence", "caller_path", "caller_line", "target_path", "condition",
+            "condition_path", "condition_line", "relationship_role"}} for p in row.pop("preconditions", [])]
         invocation = row.pop("invocation_context", None)
         control = ({k: {field: v for field, v in value.items() if field != "sources"}
                     for k, value in invocation.items() if isinstance(value, dict)} if invocation else None)
@@ -102,6 +113,46 @@ def workflow_behavior(bundle):
         row.pop("triggers", None)
         behavior.append((row, note, preconditions, control))
     return behavior
+
+
+def prerequisite_validation_preserved(baseline, revised):
+    """Compare the established GAP-03 contract while allowing the additive source inventory."""
+    before = read(baseline, "workflow-prerequisite-validation")
+    after = read(revised, "workflow-prerequisite-validation")
+    legacy_counts = set(before.get("counts", {}))
+    if (before.get("status") != after.get("status") or before.get("errors") != after.get("errors")
+            or any(before["counts"].get(key) != after["counts"].get(key) for key in legacy_counts)):
+        return False
+    recognition = after.get("recognition")
+    if not recognition:
+        return False
+    counts = recognition.get("counts", {})
+    categories = (counts.get("recognized"), counts.get("partially_recognized"), counts.get("unresolved"))
+    coordinate = after.get("source_coordinate_validation", {})
+    return (recognition.get("status") in {"PASS", "NOT OBSERVED"}
+            and all(isinstance(value, int) and value >= 0 for value in categories)
+            and counts.get("source_discovered") == sum(categories)
+            and coordinate.get("status") == "PASS"
+            and coordinate.get("shared_relationship_references") == 12)
+
+
+def normalized_workflow_relationships(workflows):
+    """Compare legacy path/line relationships with explicit caller/target coordinates."""
+    result = []
+    for workflow in workflows:
+        row = dict(workflow)
+        relations = []
+        for item in row.get("prerequisites", []):
+            caller = item.get("caller_path", item.get("caller"))
+            line = item.get("caller_line", item.get("line"))
+            target = item.get("target_path", item.get("path"))
+            condition = item.get("condition")
+            relations.append((caller, line, target, condition,
+                              item.get("condition_path", caller if condition else None), item.get("condition_line"),
+                              item.get("relationship_role", item.get("role")), item.get("basis")))
+        row["prerequisites"] = sorted(relations, key=str)
+        result.append(row)
+    return result
 
 
 def assess(baseline, revised, examples):
@@ -116,11 +167,16 @@ def assess(baseline, revised, examples):
     contracts = ("calculation-contracts.json", "operation-ownership.json",
                  "workflow-prerequisite-validation.json", "maintenance-journeys.json")
     diagram_assets = [name for name in baseline.namelist() if name.startswith("workflow_") and name.endswith((".dot", ".svg"))]
-    regressions = [key for key in preserved if old[key] != new[key]]
+    regressions = [key for key in preserved if (normalized_workflow_relationships(old[key]) !=
+                    normalized_workflow_relationships(new[key]) if key == "functional_workflows" else old[key] != new[key])]
     if workflow_behavior(baseline) != workflow_behavior(revised):
         regressions.append("Workflow prerequisite behavior, identities or graphs")
-    regressions.extend(name for name in [*contracts, *diagram_assets]
+    regressions.extend(name for name in ("calculation-contracts.json", "operation-ownership.json",
+                                         "maintenance-journeys.json", *diagram_assets)
                        if name not in revised.namelist() or baseline.read(name) != revised.read(name))
+    if ("workflow-prerequisite-validation.json" not in revised.namelist()
+            or not prerequisite_validation_preserved(baseline, revised)):
+        regressions.append("workflow-prerequisite-validation.json")
     release = read(revised, "release-quality")
     prior_gates = read(baseline, "release-quality")["gate_results"]
     gates = release["gate_results"]

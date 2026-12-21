@@ -368,6 +368,9 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             if cache:
                 store, folder = cache
                 inputs = [agent_id, "direct", "provider-token-limits", settings, schema.model_json_schema(), payload]
+                prompt_files = [ROOT / "app" / name for name in ("agent_runner.py", "direct.py")]
+                prompt_signature = digest(encode([(path.name, digest(path.read_bytes())) for path in prompt_files]))
+                inputs += ["request-prompt-code-v1", prompt_signature]
                 if sources is not None:
                     inputs += ["source-v1", sources.archive_sha256, sources.policy_signature, assets]
                     if agent_id == "A3":

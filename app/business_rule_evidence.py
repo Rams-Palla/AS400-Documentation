@@ -435,9 +435,15 @@ def branch_errors(decision, workflows, source_url):
         if SQL_STATUS.search(guard["condition"]):
             from .business_rule_sql import condition_label, origins
 
-            actual = [row["origin"] for row in origins(flow, guard)
+            analysis = origins(flow, guard)
+            if not analysis["coverage"]["complete"]:
+                return ["The SQL diagnostic has a reaching path without a verified origin."]
+            actual = [row["origin"] for row in analysis["origins"]
                       if row["origin"] == decision.get("sql_origin")]
-            if not actual or condition_label(guard["condition"], actual[0]) != decision["condition"]:
+            matching_paths = [path for row in analysis["origins"] if row["origin"] == decision.get("sql_origin")
+                              for path in row["reaching_paths"]]
+            if (not actual or not matching_paths or
+                    condition_label(guard["condition"], actual[0]) != decision["condition"]):
                 return ["The diagnostic is attached to a different SQL statement."]
             nodes.insert(0, flow.nodes[actual[0]["node"]])
         for node in nodes:

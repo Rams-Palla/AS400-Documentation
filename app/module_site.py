@@ -550,7 +550,8 @@ class BusinessSite:
                     workflows = [flow for flow in self.functional_workflows if flow["module"] == node.key]
                     if workflows:
                         data[topic] = paragraph("Each entry identifies the trigger and source-backed path for one operation.") + self.workflow_links(workflows)
-                        prerequisites = {(row["path"], row["caller"], row["line"]) for flow in workflows for row in flow["prerequisites"]}
+                        prerequisites = {(row["target_path"], row["caller_path"], row["caller_line"])
+                                         for flow in workflows for row in flow["prerequisites"]}
                         data[topic] += rows(["Shared prerequisite", "Executable source"],
                                             ([self.member(path), self.cite(caller, line)] for path, caller, line in sorted(prerequisites)))
                 diagram = self.picture(generated[topic], title, self.diagram_explanation(topic)) if topic in generated else ""
@@ -705,7 +706,8 @@ class BusinessSite:
             else:
                 overview += rows(["Entry trigger", "Business outcome"], [[" · ".join(workflow["triggers"]), workflow["outcome"] or "See source-supported exits"]])
             if not publication["preconditions"]:
-                overview += rows(["Prerequisite", "Shared processing source"], ([self.member(row["path"]), self.cite(row["caller"], row["line"])]
+                overview += rows(["Prerequisite", "Shared processing source"], ([self.member(row["target_path"]),
+                                                                                     self.cite(row["caller_path"], row["caller_line"])]
                                  for row in workflow["prerequisites"]))
             overview += list_items(workflow["limitations"])
             node.add(workflow["id"] + "_entry", "Entry and outcome", overview)
@@ -1546,6 +1548,58 @@ class BusinessSite:
     def structures(self, node):
         layouts = sorted(self.doc["record_layouts"], key=lambda row: (row["name"].casefold(), row["path"]))
         node.add("structure_list", "Data Structure List", self.record_listing(layouts) or paragraph(UNAVAILABLE))
+        dsi_links = [Link("dsi_data_dictionary.html", "Data Dictionary"),
+                     Link("dsi_interfaces.html", "Program and File Interface Reference"),
+                     Link("dsi_field_lineage.html", "Field-Level Lineage Explorer"),
+                     Link("data-structure-catalog.json", "Canonical data structure catalog"),
+                     Link("interface-catalog.json", "Canonical interface catalog"),
+                     Link("field-lineage.json", "Canonical field lineage"),
+                     Link("data-relationship-validation.json", "DSI validation and unresolved items")]
+        node.add("dsi_navigation", "Data and Interface Analysis", list_items(dsi_links))
+        dictionary = self.page("dsi_data_dictionary", "Data Dictionary", node)
+        structures = self.doc.get("data_structure_catalog", {}).get("structures", [])
+        dictionary.add("dsi_structures", "Declared Structures and Fields",
+                       rows(["Structure", "Kind", "Field", "Type", "Length", "Scale", "Declaration"],
+                            ([Link(f'{file_key(row["path"])}.html', row["name"]), row["kind"], field["name"],
+                              field.get("type") or "Not declared", field.get("length") or "Not declared",
+                              field.get("scale") or "—", self.cite(row["path"], field["evidence"]["line"])]
+                             for row in structures for field in row["fields"])))
+        dictionary.add("dsi_structures_without_fields", "Structures Without Extracted Fields",
+                       rows(["Structure", "Kind", "Source"],
+                            ([Link(f'{file_key(row["path"])}.html', row["name"]), row["kind"],
+                              self.cite(row["path"], row["line"])] for row in structures if not row["fields"])))
+        dictionary.add("dsi_data_graph", "Data Structure Relationships",
+                       self.picture("data-structures", "Declared data structure relationships"))
+        interfaces_page = self.page("dsi_interfaces", "Program and File Interface Reference", node)
+        interfaces = self.doc.get("interface_catalog", {}).get("interfaces", [])
+        interfaces_page.add("dsi_interface_rows", "Discovered Interfaces",
+                            rows(["Type", "Direction", "Caller / producer", "Target / structure", "Operation", "Mapping status", "Source"],
+                                 ([row.get("type"), row.get("direction") or "Unspecified",
+                                   self.member(row["caller"]) if row.get("caller") else ", ".join(
+                                       self.members[p]["member"] for p in row.get("producer_consumers", []) if p in self.members),
+                                   Link(f'{file_key(row.get("target_path", row.get("path")))}.html',
+                                        row.get("structure_name") or row.get("target_path") or row.get("path"))
+                                   if row.get("target_path", row.get("path")) in self.members else
+                                   row.get("structure_name") or row.get("target_name") or "Unresolved",
+                                   row.get("operation") or row.get("mechanism") or "—",
+                                   row.get("mapping_status") or "Structure declared; runtime mapping not established",
+                                   self.cite(row["path"], row["line"]) if row.get("path") else "Unavailable"]
+                                  for row in interfaces)))
+        interfaces_page.add("dsi_interface_limits", "Evidence and Runtime Limits",
+                             paragraph("Declarations and deterministic source references do not prove runtime execution. "
+                                       "Parameter mappings remain unresolved unless caller arguments and receiver declarations "
+                                       "can be structurally matched; field-name similarity is not used."))
+        lineage_page = self.page("dsi_field_lineage", "Field-Level Lineage Explorer", node)
+        mappings = self.doc.get("field_lineage", {}).get("mappings", [])
+        lineage_page.add("dsi_lineage_rows", "Source-Backed Field Uses",
+                         rows(["Field", "Structure", "Program", "Variable", "Flow", "Qualification", "Evidence"],
+                              ([Link(f'{file_key(row["source_member"])}.html', row["field"]),
+                                row["source_member"], self.member(row["program"]), row.get("variable") or "Not resolved",
+                                row["flow"], row["mapping_status"], self.cite(row["program"], row["program_line"])]
+                               for row in mappings)))
+        lineage_page.add("dsi_lineage_notice", "Lineage Scope",
+                         paragraph("Mappings represent explicit extracted field references. They are partial unless each "
+                                   "intermediate assignment, branch, interface boundary and destination is source-established."))
         self.assess(node, "structure_list", "Data Structure List", "structure_list", [], bool(layouts))
         index = self.page("structure_index", "Data Structure Index", node)
         index.add("alphabetical_structures", "Alphabetical Index", self.record_listing(layouts) or paragraph(UNAVAILABLE))
@@ -1845,7 +1899,8 @@ WARN_IF_UNDOCUMENTED = NO
         assets["workflow-contracts.json"] = encode(contracts)
         validation = validate_publication(site.workflow_projection, contracts["workflows"], site_model["functional_workflows"],
                                           assets, lambda path, line: f'{source_key(path)}.html#L{line}'
-                                          if line in site.sources.get(path, {}) else None)
+                                          if line in site.sources.get(path, {}) else None,
+                                          source_lines=site.sources)
         assets["workflow-prerequisite-validation.json"] = encode(validation)
     assets["site-model.json"] = encode(site_model)
     assets["site-contract.json"] = encode(CONTRACT)
