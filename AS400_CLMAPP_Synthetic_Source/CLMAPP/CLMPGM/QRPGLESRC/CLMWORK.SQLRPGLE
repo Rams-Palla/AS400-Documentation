@@ -1,0 +1,32 @@
+**free
+ctl-opt dftactgrp(*no) actgrp(*caller) option(*srcstmt);
+dcl-pi *n;
+  rid char(12) const;
+  rc char(16);
+end-pi;
+dcl-s cid char(12);
+dcl-s act char(2);
+dcl-s who char(8);
+dcl-s dt char(8);
+dcl-s txt char(30);
+dcl-s diary char(12);
+dcl-s n int(10);rc='OK';
+exec sql select CLAIMID, ACTION, ACTOR, EVENTDATE, NOTE, PAYID into :cid, :act, :who, :dt, :txt, :diary from CREQ where REQID=:rid;
+if sqlcode<>0; rc='SQLERROR'; return; endif;
+select;
+when act='NT';
+ if txt=*blanks; rc='NOTEXT'; return; endif;
+ exec sql insert into CNOTE values (:rid,:cid,:who,:txt);
+when act='DO';
+ if txt=*blanks; rc='NOTEXT'; return; endif;
+ exec sql insert into CDIARY values (:rid,:cid,:dt,'O',:txt);
+when act='DC';
+ exec sql select count(*) into :n from CDIARY where DIARYID=:diary and CLAIMID=:cid and DIARSTAT='O';
+ if sqlcode<>0; rc='SQLERROR'; return; endif;
+ if n=0; rc='NODIARY'; return; endif;
+ exec sql update CDIARY set DIARSTAT='C' where DIARYID=:diary;
+other; rc='BADACTION'; return;
+endsl;
+if sqlcode<>0; rc='SQLERROR'; endif;
+
+return;

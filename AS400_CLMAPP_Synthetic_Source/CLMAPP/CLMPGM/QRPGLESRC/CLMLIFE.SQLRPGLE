@@ -1,0 +1,34 @@
+**free
+ctl-opt dftactgrp(*no) actgrp(*caller) option(*srcstmt);
+dcl-pi *n;
+  rid char(12) const;
+  rc char(16);
+end-pi;
+dcl-s cid char(12);
+dcl-s act char(2);
+dcl-s txt char(30);
+dcl-s n int(10); dcl-s reserve packed(13:2); dcl-s paid packed(13:2);
+dcl-s strict packed(13:2);
+rc='OK';
+exec sql select CLAIMID, ACTION, NOTE into :cid, :act, :txt from CREQ where REQID=:rid;
+if sqlcode<>0; rc='SQLERROR'; return; endif;
+if act='RO';
+ if txt=*blanks; rc='NOTEXT'; return; endif;
+ exec sql update CCLAIM set CLMSTAT='O' where CLAIMID=:cid;
+else;
+ exec sql select count(*) into :n from CPAY where CLAIMID=:cid and PAYSTAT='P';
+ if sqlcode<>0; rc='SQLERROR'; return; endif;
+ if n>0; rc='PENDING'; return; endif;
+ exec sql select count(*) into :n from CDIARY where CLAIMID=:cid and DIARSTAT='O';
+ if sqlcode<>0; rc='SQLERROR'; return; endif;
+ if n>0; rc='DIARYOPEN'; return; endif;
+ exec sql select CFGVAL into :strict from CCFG where CFGKEY='ZERORES';
+ if sqlcode<>0; rc='SQLERROR'; return; endif;
+ exec sql select RESAMT,PAIDAMT into :reserve,:paid from CFEAT where CLAIMID=:cid and COVCODE='COL';
+ if sqlcode<>0; rc='SQLERROR'; return; endif;
+ if strict=1 and reserve<>paid; rc='OPENRESERVE'; return; endif;
+ exec sql update CCLAIM set CLMSTAT='C' where CLAIMID=:cid;
+endif;
+if sqlcode<>0; rc='SQLERROR'; endif;
+
+return;

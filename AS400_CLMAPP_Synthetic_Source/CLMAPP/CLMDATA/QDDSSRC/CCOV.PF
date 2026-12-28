@@ -1,0 +1,8 @@
+     A                                      UNIQUE
+     A          R CCOVR
+     A            POLICYID      12A
+     A            COVCODE        3A
+     A            LIMAMT        13P 2
+     A            DEDAMT        13P 2
+     A          K POLICYID
+     A          K COVCODE

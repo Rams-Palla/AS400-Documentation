@@ -1,0 +1,54 @@
+{
+  "operations": [
+    ["CLMAUTH", "authoriz|approv"],
+    ["CLMREG", "register|registration"],
+    ["CLMASSESS", "assess|net.*claim"],
+    ["CLMPAYQ", "queue|pending payment"],
+    ["CLMPAYI", "issue|issuance"],
+    ["CLMVOID", "void|cancel payment"],
+    ["CLMLIFE", "clos"],
+    ["CLMLIFE", "reopen"],
+    ["CLMRES", "reserv"],
+    ["CLMREC", "recover"],
+    ["CLMENTRY", "enter|submit|capture|entry"],
+    ["CLMIMPORT", "import|inbound"],
+    ["CLMEXPORT", "export|outbound"],
+    ["CLMINQ", "inquir|view|look up|search"],
+    ["CLMWORK", "note"],
+    ["CLMWORK", "(?:create|open|add).*diary|diary.*(?:open|creation)"],
+    ["CLMWORK", "(?:clos|complet).*diary|diary.*(?:clos|complet)"],
+    ["CLMDIAR", "report|print" ]
+  ],
+  "support": [["CLMREG", "CLMTERM"], ["CLMASSESS", "CLMNET"], ["CLMPAYQ", "CLMAUTH"],
+              ["CLMPAYI", "CLMAUTH"], ["CLMVOID", "CLMAUTH"], ["CLMIMPORT", "CLMVALID"]],
+  "excluded_primary": ["CLMBUILD", "CLMPROC", "CLMBATCH", "CLMNIGHT", "CLMSUBMIT", "CLMONLINE", "CLMVALID", "CLMTERM"],
+  "distinct_modules": [["CLMAUTH", "CLMPAYQ"], ["CLMAUTH", "CLMVOID"], ["CLMAUTH", "CLMWORK"],
+                       ["CLMREG", "CLMASSESS"], ["CLMIMPORT", "CLMASSESS"]],
+  "dispatch_caller": "CLMPROC",
+  "dispatch_lines": [66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77],
+  "branch_evidence": [
+    ["CLMLIFE", "^Close claim$", ["PENDING", "DIARYOPEN", "OPENRESERVE", "CLMSTAT='C'"]],
+    ["CLMLIFE", "^Reopen claim$", ["NOTEXT", "CLMSTAT='O'"]],
+    ["CLMWORK", "note", ["WHEN ACT='NT'", "INSERT INTO CNOTE"]],
+    ["CLMWORK", "open.*diary", ["WHEN ACT='DO'", "INSERT INTO CDIARY"]],
+    ["CLMWORK", "clos.*diary", ["WHEN ACT='DC'", "NODIARY", "DIARSTAT='C'"]]
+  ],
+  "calculation_owners": ["CLMPAYQ", "CLMPAYI", "CLMAUTH", "CLMASSESS", "CLMIMPORT"],
+  "relationship_accuracy": {
+    "caller": "CLMPROC",
+    "shared_prerequisite": ["CLMAUTH", 54],
+    "dispatches": [
+      ["Add note", "CLMWORK", "NT", 73, 34],
+      ["Open diary entry", "CLMWORK", "DO", 74, 34],
+      ["Close diary entry", "CLMWORK", "DC", 75, 34],
+      ["Close claim", "CLMLIFE", "CL", 76, 13],
+      ["Reopen claim", "CLMLIFE", "RO", 77, 13]
+    ],
+    "view_member": "REPORTS",
+    "view_calculations": [
+      ["F.RESAMT-F.PAIDAMT", "OPENRES", "CLMSYN/CLMFINV"],
+      ["F.PAIDAMT-F.RECAMT", "NETLOSS", "CLMSYN/CLMFINV"]
+    ],
+    "filtered_view": ["CLMSYN/CLMREJV", "R.RESULT<>'OK'"]
+  }
+}

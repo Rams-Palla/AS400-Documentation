@@ -1,0 +1,9 @@
+     A                                      UNIQUE
+     A          R CCLAIMR
+     A            CLAIMID       12A
+     A            POLICYID      12A
+     A            LOSSDATE       8A
+     A            CLMSTAT        1A
+     A            CURRENCY       3A
+     A            VERSION        5P 0
+     A          K CLAIMID

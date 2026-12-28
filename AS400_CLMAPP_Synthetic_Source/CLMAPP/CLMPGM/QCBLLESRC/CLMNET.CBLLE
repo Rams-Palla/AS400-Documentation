@@ -1,0 +1,17 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CLMNET.
+       DATA DIVISION.
+       LINKAGE SECTION.
+       COPY NETIF.
+       PROCEDURE DIVISION USING N-GROSS N-DEDUCT N-LIMIT
+           N-NET N-RESULT.
+           MOVE 'OK' TO N-RESULT
+           MOVE ZERO TO N-NET
+           IF N-GROSS < ZERO OR N-DEDUCT < ZERO OR N-LIMIT < ZERO
+               MOVE 'BADAMOUNT' TO N-RESULT
+           ELSE
+               COMPUTE N-NET = N-GROSS - N-DEDUCT
+               IF N-NET < ZERO MOVE ZERO TO N-NET END-IF
+               IF N-NET > N-LIMIT MOVE N-LIMIT TO N-NET END-IF
+           END-IF
+           GOBACK.

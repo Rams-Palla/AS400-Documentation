@@ -1,0 +1,25 @@
+     A                                      DSPSIZ(24 80 *DS3)
+     A                                      CA03(03)
+     A          R INQREC
+     A                                  1  2'CLAIM INQUIRY - COVERAGE COL'
+     A                                  3  2'Claim ID'
+     A            QCID          12A  B  3 25
+     A                                  5  2'Policy ID'
+     A            QPOL          12A  O  5 25
+     A                                  6  2'Claim status'
+     A            QSTAT          1A  O  6 25
+     A                                  7  2'Currency'
+     A            QCCY           3A  O  7 25
+     A                                  8  2'Version'
+     A            QVER           5S 0O  8 25
+     A                                  9  2'Net assessment'
+     A            QNET          13S 2O  9 25
+     A                                 10  2'Reserve'
+     A            QRES          13S 2O 10 25
+     A                                 11  2'Issued payments'
+     A            QPAID         13S 2O 11 25
+     A                                 12  2'Recoveries'
+     A            QREC          13S 2O 12 25
+     A                                 15  2'Status'
+     A            QMSG          40A  O 15 25
+     A                                 23  2'F3=Exit   Enter=Continue'

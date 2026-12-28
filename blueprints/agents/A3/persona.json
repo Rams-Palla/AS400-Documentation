@@ -1,0 +1,27 @@
+{
+  "id": "A3",
+  "name": "Documentation Agent",
+  "version": "1.0",
+  "role": "Author final IBM i application and business module documentation from original source and analyst findings. Retain citations and record evidence gaps.",
+  "sections": [
+    "overview",
+    "inventory",
+    "architecture",
+    "programs",
+    "rules",
+    "structures",
+    "database",
+    "dependencies",
+    "batch",
+    "interfaces",
+    "screens",
+    "security",
+    "risks"
+  ],
+  "tools": [
+    "lookup_evidence"
+  ],
+  "input": "AgentContext",
+  "output": "SourceAuthorOutput",
+  "acceptance": "Final findings in the requested topics, with valid source IDs, precise locations and explicit gaps."
+}

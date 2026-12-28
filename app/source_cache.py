@@ -1,0 +1,137 @@
+"""Content-addressed source-member caches scoped to one project and source snapshot."""
+
+import json
+from threading import Lock
+import zlib
+from functools import lru_cache
+
+from .config import ROOT
+from .source_evidence import SourceEvidence
+from .store import digest, encode
+
+CACHE_SCHEMA = "decoded-source-v1"
+_LOAD_LOCK = Lock()
+
+
+def inventory_signature(discovery):
+    from .source_evidence import SOURCE_KINDS
+    rows = sorted((row["path"], row["kind"], row["sha256"], row["line_count"])
+                  for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS)
+    return digest(encode(rows))
+
+
+def processing_signature():
+    """Invalidate decoded data if any source decoder or evidence policy code changes."""
+    paths = [ROOT / "app" / name for name in ("discovery.py", "manual.py", "source_evidence.py")]
+    paths.append(ROOT / "requirements.txt")
+    return digest(encode([(path.name, digest(path.read_bytes())) for path in paths]))
+
+
+def load_discovery(store, project_id, source):
+    """Reuse discovery only when the immutable snapshot and discovery code both match."""
+    from .discovery import discover
+
+    code_hash = digest((ROOT / "app" / "discovery.py").read_bytes())
+    fingerprint = digest(encode(["discovery-v1", source["sha256"], code_hash]))
+    key = f"{project_id}/dc/{fingerprint}.json"
+    if store.exists(key):
+        result = json.loads(store.read(key))
+        if result.get("archive_sha256") != source["sha256"]:
+            raise ValueError("Discovery checkpoint does not match the source archive.")
+        return result, None, {"status": "persistent-hit", "archive_reads": 0}
+    archive = store.read(source["key"])
+    if digest(archive) != source["sha256"]:
+        raise ValueError("Stored source archive does not match its recorded fingerprint.")
+    result = discover(archive)
+    store.put(key, encode(result))
+    return result, archive, {"status": "created", "archive_reads": 1,
+                             "archive_bytes_read": len(archive)}
+
+
+def cache_index_key(project_id, source_sha256, discovery, policy_signature):
+    inventory = inventory_signature(discovery)
+    processing = processing_signature()
+    fingerprint = digest(encode([CACHE_SCHEMA, source_sha256, inventory, policy_signature, processing]))
+    return (f"{project_id}/sc/{fingerprint}/index.json",
+            {"schema": CACHE_SCHEMA, "source_sha256": source_sha256, "inventory_signature": inventory,
+             "policy_signature": policy_signature, "processing_signature": processing})
+
+
+def _write_cache(store, project_id, source, discovery, archive):
+    policy = SourceEvidence.current_policy_signature()
+    index_key, identity = cache_index_key(project_id, source["sha256"], discovery, policy)
+    if store.exists(index_key):
+        index = store.read(index_key)
+        import json
+        return {"index_key": index_key, "status": "persistent-hit", "members": len(json.loads(index)["entries"]),
+                "bytes_read_from_source": 0, "index_sha256": digest(index)}
+
+    archive_reads = 0
+    if archive is None:
+        archive = store.read(source["key"])
+        archive_reads = len(archive)
+    snapshot = SourceEvidence(archive, discovery)
+    folder = index_key.rsplit("/", 1)[0]
+    entries = {}
+    for path in snapshot.index():
+        member = snapshot.paths[path]
+        record = {"path": path, "sha256": member["sha256"], "kind": member["kind"],
+                  "line_count": member["line_count"], "lines": snapshot.lines(path)}
+        payload = zlib.compress(encode(record), level=6)
+        member_key = f"{folder}/m/{digest(path.encode())[:32]}.z"
+        store.put(member_key, payload)
+        entries[path] = {"key": member_key, "payload_sha256": digest(payload),
+                         "source_sha256": member["sha256"], "line_count": member["line_count"]}
+    index = {**identity, "project_id": project_id, "entries": entries}
+    raw_index = encode(index)
+    store.put(index_key, raw_index)
+    return {"index_key": index_key, "status": "created", "members": len(entries),
+            "bytes_read_from_source": archive_reads, "index_sha256": digest(raw_index)}
+
+
+def ensure_source_cache(store, project_id, source, discovery, archive=None):
+    """Create cache entries once, after discovery, with an idempotent content key."""
+    return _write_cache(store, project_id, source, discovery, archive)
+
+
+@lru_cache(maxsize=1)
+def _load_cached_source(store, index_key, source_sha256, policy_signature, expected_identity, inventory_payload):
+    index = json.loads(store.read(index_key))
+    if any(index.get(key) != value for key, value in json.loads(expected_identity).items()):
+        raise ValueError("Persistent source cache fingerprints do not match the current processing version.")
+    if (index.get("schema") != CACHE_SCHEMA or index.get("source_sha256") != source_sha256
+            or index.get("policy_signature") != policy_signature):
+        raise ValueError("Persistent source cache identity does not match the active source.")
+    records = {}
+    for path, entry in index["entries"].items():
+        payload = store.read(entry["key"])
+        if digest(payload) != entry["payload_sha256"]:
+            raise ValueError("Persistent source cache member checksum mismatch.")
+        record = json.loads(zlib.decompress(payload))
+        if (record.get("path") != path or record.get("sha256") != entry["source_sha256"]
+                or len(record.get("lines", [])) != entry["line_count"]):
+            raise ValueError("Persistent source cache member does not match its index.")
+        records[path] = record["lines"]
+    return SourceEvidence.from_cached_lines(json.loads(inventory_payload), policy_signature, records)
+
+
+def load_source_evidence(store, project_id, source, discovery):
+    policy = SourceEvidence.current_policy_signature()
+    index_key, identity = cache_index_key(project_id, source["sha256"], discovery, policy)
+    if store.exists(index_key):
+        inventory_payload = encode({"archive_sha256": discovery["archive_sha256"],
+                                    "inventory": discovery["inventory"]}).decode()
+        with _LOAD_LOCK:
+            snapshot = _load_cached_source(store, index_key, source["sha256"], policy,
+                                           encode(identity).decode(), inventory_payload)
+        return snapshot, {"status": "persistent-hit", "members": len(snapshot.paths), "archive_reads": 0}
+    archive = store.read(source["key"])
+    snapshot = SourceEvidence(archive, discovery)
+    result = _write_cache(store, project_id, source, discovery, archive)
+    return snapshot, {"status": result["status"], "members": result["members"],
+                      "archive_reads": 1 if result["bytes_read_from_source"] else 0}
+
+
+def clear_memory_cache():
+    """Clear process-local decoded lines for deterministic cache tests and service recycling."""
+    _load_cached_source.cache_clear()

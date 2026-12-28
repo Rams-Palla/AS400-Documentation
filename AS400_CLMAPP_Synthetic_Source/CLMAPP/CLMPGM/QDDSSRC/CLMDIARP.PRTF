@@ -1,0 +1,8 @@
+     A          R HEAD
+     A                                      SPACEB(2)
+     A                                     1'OPEN CLAIM DIARIES'
+     A          R DETAIL
+     A                                      SPACEB(1)
+     A            DCLAIM        12A        1
+     A            DDATE          8A       15
+     A            DNOTE         30A       25

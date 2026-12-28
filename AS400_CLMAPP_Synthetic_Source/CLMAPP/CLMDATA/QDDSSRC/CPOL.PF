@@ -1,0 +1,9 @@
+     A                                      UNIQUE
+     A          R CPOLR
+     A            POLICYID      12A
+     A            PARTYID       12A
+     A            EFFDATE        8A
+     A            EXPDATE        8A
+     A            POLSTAT        1A
+     A            CURRENCY       3A
+     A          K POLICYID

@@ -1,0 +1,4 @@
+dcl-pr Process extpgm('CLMPROC');
+  requestId char(12) const;
+  result char(16);
+end-pr;
