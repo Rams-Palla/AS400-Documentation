@@ -6,15 +6,16 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 import time
 from contextlib import contextmanager, nullcontext
-from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
 import httpx
 
-from .config import AGENT_RUNTIME, MODE
+from .config import AGENT_RUNTIME, DATA, MODE, remote_source_settings
 from .agents import TITLES
 from .intake import snapshot
 from .progress import write_event
@@ -123,6 +124,22 @@ def start(store, args, actor):
     print(f"as400: project {project_id}, run {run_id}", file=sys.stderr, flush=True)
     dispatch(store, project_id, run_id)
     return wait_run(store, project_id, args.timeout)
+
+
+def start_remote(store, args, actor):
+    """Stage an SFTP source directory into a temporary snapshot, then run normally."""
+    settings = remote_source_settings()
+    source_name = PurePosixPath(settings["remote"].rstrip("/")).name
+    if not source_name:
+        raise Conflict("SOURCE_SFTP_REMOTE_PATH must name a source directory.")
+    from .stage import stage
+
+    DATA.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="as400-remote-source-", dir=DATA) as folder:
+        args.source = Path(folder) / source_name
+        stage(settings["host"], settings["user"], settings["port"], settings["remote"],
+              args.source, settings["identity"], settings["known_hosts"])
+        return start(store, args, actor)
 
 
 def decision(store, project, args, actor):
@@ -294,6 +311,12 @@ def parser():
     run.add_argument("--timeout", type=int, default=900)
     run.add_argument("--interactive", action="store_true", help="Review and publish in one session")
     run.add_argument("--port", type=int, help="Serve the draft at review and the final release after publication")
+    remote = commands.add_parser("run-remote", help="Fetch the configured SFTP source folder, snapshot it, and run")
+    remote.add_argument("--project")
+    remote.add_argument("--name", default="IBM i Documentation")
+    remote.add_argument("--timeout", type=int, default=900)
+    remote.add_argument("--interactive", action="store_true", help="Review and publish in one session")
+    remote.add_argument("--port", type=int, help="Serve the draft at review and the final release after publication")
     for name in ("list", "stage"):
         commands.add_parser(name)
     stage = commands.choices["stage"]
@@ -370,10 +393,10 @@ def main(argv=None):
             print(json.dumps([{"project": p["id"], "name": p["name"],
                                "status": (current(p) or {}).get("status")} for p in store.list()], indent=2))
             return 0
-        if args.command == "run":
+        if args.command in {"run", "run-remote"}:
             if args.port and not args.interactive:
                 raise Conflict("--port requires --interactive.")
-            project = start(store, args, actor)
+            project = start_remote(store, args, actor) if args.command == "run-remote" else start(store, args, actor)
         else:
             project = store.get(args.project)
             if args.command == "status" and args.watch:

@@ -15,11 +15,25 @@ DATA = Path(os.getenv("APP_DATA", str(ROOT / ".runtime/headless"))).resolve()
 MAX_ARCHIVE = 25 * 1024 * 1024
 MAX_EXPANDED = 100 * 1024 * 1024
 
+
 def required(*names):
     missing = [name for name in names if not os.getenv(name)]
     if missing:
         raise RuntimeError("Missing configuration: " + ", ".join(missing))
     return [os.environ[name] for name in names]
+
+
+def remote_source_settings():
+    """Return the pinned OpenSSH settings used to stage a remote source folder."""
+    host, user, port, remote, identity, known_hosts = required(
+        "SOURCE_SFTP_HOST", "SOURCE_SFTP_USER", "SOURCE_SFTP_PORT", "SOURCE_SFTP_REMOTE_PATH",
+        "SOURCE_SFTP_IDENTITY_FILE", "SOURCE_SFTP_KNOWN_HOSTS")
+    try:
+        port = int(port)
+    except ValueError as exc:
+        raise RuntimeError("SOURCE_SFTP_PORT must be an integer.") from exc
+    return {"host": host, "user": user, "port": port, "remote": remote,
+            "identity": Path(identity).expanduser(), "known_hosts": Path(known_hosts).expanduser()}
 
 def credential():
     from azure.identity import AzureCliCredential, ManagedIdentityCredential

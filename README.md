@@ -4,22 +4,22 @@ The CLI snapshots an approved IBM i source export and generates a searchable Dox
 
 ## Current local review draft
 
-[Open CLMAPP revision 81 on port 8030](http://127.0.0.1:8030/). This direct-mode review draft uses `AS400_CLMAPP_Synthetic_Source.zip`, preserves the A1/A2/A3 Azure OpenAI `gpt-5-mini` assignments, and adds DSI-01 data structure, interface, field-lineage and validation catalogs. [Revision 81 ZIP](.runtime/gap-05-dsi-01/targeted-evidence-v81.zip) · [DSI-01 status](docs/gap-05-dsi-01.md) · [Data Structure Catalog](http://127.0.0.1:8030/data-structure-catalog.json) · [Interface Catalog](http://127.0.0.1:8030/interface-catalog.json) · [Field Lineage](http://127.0.0.1:8030/field-lineage.json) · [DSI Validation](http://127.0.0.1:8030/data-relationship-validation.json) · [DSI relationship diagram](http://127.0.0.1:8030/data-structures.svg) · [Business Rule Index](http://127.0.0.1:8030/business_rule_index.html)
+[Open IBM i Documentation revision 8 on port 8030](http://127.0.0.1:8030/). This direct-mode review draft uses the VM folder `/home/azureuser/AS400-Documentation/sourcefiles`, fetched over verified OpenSSH/SFTP, and preserves the A1/A2/A3 Azure OpenAI `gpt-5-mini` assignments.
 
 To reopen the saved draft when the viewer is stopped, run:
 
 ```powershell
 $env:APP_MODE = 'local'
 $env:AGENT_RUNTIME = 'direct'
-$env:APP_DATA = '.runtime/gap-04-path-sensitive'
-$project = 'c7b640ffb25f4205ab1f272735243264'
-$revision = 81
+$env:APP_DATA = '.runtime/hybrid-reconciliation-eadeb7e3fa9d4ba0adbe30664ae75d7b'
+$project = '03510ce3c9db46c294f9598fc883ba44'
+$revision = 8
 $viewerPort = 8030
-# Source, checkpoint, run state and saved bundles are under .runtime/gap-04-path-sensitive.
+# Remote source snapshot, checkpoints, run state and saved bundles are under this APP_DATA directory.
 .\.venv\Scripts\python.exe -m app.cli serve $project --draft $revision --port $viewerPort
 ```
 
-The v81 export is also saved at `.runtime/gap-05-dsi-01/targeted-evidence-v81.zip`. The current run reuses the v77 analysis and documentation checkpoints; the assembly rebuild made no A1, A2 or A3 model requests.
+The source snapshot contains 134 files. Discovery and its decoded source-member cache completed before A1/A2 analysis. The current revision 8 draft is awaiting SME review.
 
 The pipeline now keeps project-scoped, compressed decoded source-member caches and exact-input A1/A2/A3 phase checkpoints in the artifact store. Cache identities include source and implementation fingerprints, evidence policy, model deployment and prompt/template inputs; cache hits are visible in phase metrics. Source cache entries contain source text and have the same project-scoped access boundary as the original export. [Checkpoint and cache design](docs/architecture.md)
 
@@ -39,6 +39,18 @@ $env:APP_DATA = '.runtime/headless'
 $viewerPort = 8030
 .\.venv\Scripts\python.exe -m app.cli run AS400_CLMAPP_Synthetic_Source.zip --name 'CLMAPP' --interactive --port $viewerPort --timeout 14400
 ```
+
+### Ingest a source folder from a remote VM
+
+The CLI can fetch a configured remote folder over OpenSSH/SFTP, validate and snapshot it, and then start the normal pipeline. Set these values in the ignored `config/.env` file (see `config/.env.example`): `SOURCE_SFTP_HOST`, `SOURCE_SFTP_PORT`, `SOURCE_SFTP_USER`, `SOURCE_SFTP_REMOTE_PATH`, `SOURCE_SFTP_IDENTITY_FILE`, and `SOURCE_SFTP_KNOWN_HOSTS`. The identity and known-hosts files must be available to the machine running the CLI. The remote host key must be independently verified and present in the known-hosts file; password authentication is not supported.
+
+For the `brandnew-AS400` VM, the supplied connection uses port `443`, account `azureuser`, and remote folder `/home/azureuser/AS400-Documentation/sourcefiles`. Use the public VM address when running from this workstation, and set the identity path to `C:/AS400/brandnew-AS400_key.pem`. After adding a verified known-hosts file path, run:
+
+```powershell
+\.\.venv\Scripts\python.exe -m app.cli run-remote --name 'IBM i Documentation' --interactive --port 8030 --timeout 14400
+```
+
+The SSH key is used only by the CLI to stage the folder. The pipeline snapshots it into the project artifact store before processing, so the worker does not need a live SSH connection.
 
 At the review prompt, open the draft at [http://127.0.0.1:8030/](http://127.0.0.1:8030/). Enter `approve` after reviewing the draft and `proceed` to publish it. The same URL serves the release while the command remains open. Other choices include `reject` with a reason, `revise rules` to rewrite and review only Business rules and processing logic, `rerun discovery` to rerun an earlier phase, and `leave` to save the checkpoint. Continue a saved run with `resume $project --interactive --port $viewerPort --timeout 14400`. An interrupted or timed-out wait retains its project and artifacts.
 
