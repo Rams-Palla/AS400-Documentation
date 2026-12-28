@@ -37,12 +37,19 @@ class Page:
         return "index.html" if self.key == "index" else f"{self.key}.html"
 
 
+def _slug(text, max_words=6):
+    words = re.findall(r"[a-zA-Z0-9]+", text)
+    return "_".join(words[:max_words]).lower()
+
+
 def file_key(path):
-    return "member_" + digest(path.encode())[:24]
+    name = _slug(Path(path).stem)
+    return f"member_{name}_{digest(path.encode())[:8]}"
 
 
 def source_key(path):
-    return "source_" + digest(path.encode())[:24]
+    name = _slug(Path(path).stem)
+    return f"source_{name}_{digest(path.encode())[:8]}"
 
 
 def list_items(items):
@@ -299,7 +306,7 @@ class BusinessSite:
             if not programs:
                 continue
             number = len(self.modules) + 3
-            node = self.page("module_" + digest(key.encode())[:24], f"{number}. {feature['name']}", parent)
+            node = self.page(f"module_{_slug(feature['name'])}_{digest(key.encode())[:8]}", f"{number}. {feature['name']}", parent)
             supporting = {edge["resolved"] for path in programs for edge in self.edges[path]
                           if edge["category"] in {"program call", "program invocation"}
                           and edge.get("resolved") in self.members
@@ -765,7 +772,7 @@ class BusinessSite:
         content = []
         for normalized, findings in sorted(groups.items()):
             label = findings[0]["detail"]["subfunction"]
-            key = "operation_" + digest(f"{node.key}/{normalized}".encode())[:24]
+            key = f"operation_{_slug(label)}_{digest(f'{node.key}/{normalized}'.encode())[:8]}"
             location = f"{node.url}#{key}"
             ownership = {}
             for row in findings:
@@ -1520,7 +1527,7 @@ class BusinessSite:
             groups[key].append(row)
         listing = []
         for label, members in sorted(groups.items()):
-            key = "package_" + digest(label.encode())[:16]
+            key = f"package_{_slug(label)}_{digest(label.encode())[:8]}"
             child = self.page(key, label, node)
             paths = {row["path"] for row in members}
             child.add(key + "_modules", "Related Business Modules",

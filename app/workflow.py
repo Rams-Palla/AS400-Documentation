@@ -368,6 +368,8 @@ def _execute(store, task, agent):
             if key in runtime})
     data_key = base + (f"/{agent}-data.json" if agent else "/artifact.json")
     store.put(data_key, encode(result))
+    if phase == "documentation" and not agent:
+        _write_agent_dox(store, task, run)
     output = {"key": data_key, "bundle": bundle, "runtime": runtime, "quality": quality,
               "duration_ms": round((time.monotonic() - started) * 1000)}
     if phase == "publication":
@@ -578,6 +580,42 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
     updated = store.edit(project_id, change)
     record("workflow.decisions", 1, {"action": action}, kind="counter")
     return updated
+
+
+def _write_agent_dox(store, task, run):
+    """Write agent_reasoning.dox alongside the documentation artifact after A3 completes."""
+    try:
+        from scripts.generate_agent_dox import generate
+        import tempfile
+        base = phase_key(task)
+        agents = {}
+        for agent_id in ("A1", "A2"):
+            key = f'{task["project_id"]}/{task["run_id"]}/v{task["revision"]}/analysis/1/{agent_id}-data.json'
+            if store.exists(key):
+                agents[agent_id] = read_json(store, key)
+        doc_key = base + "/artifact.json"
+        if store.exists(doc_key):
+            agents["A3"] = read_json(store, doc_key)
+        if not agents:
+            return
+        manifest = {"project_id": task["project_id"], "run_id": task["run_id"],
+                    "draft_revision": task["revision"], "source": run["source"]["name"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = ROOT / ".runtime" / "agent-dox-tmp"
+            tmp_path.mkdir(parents=True, exist_ok=True)
+            rev_dir = tmp_path / f'revision-{task["revision"]}'
+            rev_dir.mkdir(exist_ok=True)
+            import json as _json
+            (rev_dir / "manifest.json").write_text(_json.dumps(manifest), encoding="utf-8")
+            for aid, data in agents.items():
+                (rev_dir / f"{aid}.json").write_text(_json.dumps(data), encoding="utf-8")
+            out_file = rev_dir / "agent_reasoning.dox"
+            generate(rev_dir, out_file)
+            dox_key = f'{task["project_id"]}/{task["run_id"]}/v{task["revision"]}/agent_reasoning.dox'
+            store.put(dox_key, out_file.read_bytes())
+            report("agent_dox_written", key=dox_key, lines=len(out_file.read_text(encoding="utf-8").splitlines()))
+    except Exception as exc:
+        report("agent_dox_skipped", reason=str(exc))
 
 
 def error_code(exc):
