@@ -1,0 +1,6 @@
+     A                                      UNIQUE
+     A          R CPARTR
+     A            PARTYID       12A
+     A            PNAME         40A
+     A            BLOCKED        1A
+     A          K PARTYID

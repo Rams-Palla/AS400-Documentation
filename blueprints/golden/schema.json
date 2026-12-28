@@ -448,6 +448,13 @@
     },
     "member_coverage": {"type": "array", "items": {"type": "object", "required": ["path", "retained", "independent_validation"]}},
     "screen_formats": {"type": "array", "items": {"type": "object"}},
+    "data_structure_catalog": {"type": "object", "required": ["schema", "structures"]},
+    "interface_catalog": {"type": "object", "required": ["schema", "interfaces"]},
+    "field_lineage": {"type": "object", "required": ["schema", "mappings"]},
+    "data_relationship_validation": {
+      "type": "object",
+      "required": ["schema", "status", "counts", "checks", "issues", "relationships", "limitations"]
+    },
     "maintenance": {
       "type": "object",
       "required": ["index", "interfaces", "operations", "members", "runbook"],

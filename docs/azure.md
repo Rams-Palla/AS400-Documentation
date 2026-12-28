@@ -18,7 +18,7 @@ The CLI reports tokens consumed by each role. There is no application-level outp
 
 Claude remains a candidate for the same source-understanding benchmark. Its Foundry Messages API requires a compatible MAF provider and an approved deployment, region, and data-processing boundary. The current verification path uses the configured Azure OpenAI deployments. [MAF Anthropic provider](https://learn.microsoft.com/agent-framework/agents/providers/anthropic) · [Claude hosting options](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/claude-models-hosting-comparison)
 
-For a workstation POC with key authentication enabled on the model resource, set `AZURE_OPENAI_API_KEY` in the local shell using a masked prompt. The CLI uses the key for that shell session. The deployed Azure workflow still uses managed identity.
+For a workstation POC with key authentication enabled on the model resource, set `AZURE_OPENAI_API_KEY` in the local shell using a masked prompt. The local client also accepts `API_KEY` as a compatibility name when it is loaded from `config/.env`; `AZURE_OPENAI_API_KEY` takes precedence when both are set. The CLI uses the key for that shell session. The deployed Azure workflow still uses managed identity.
 
 ```powershell
 $key = Read-Host 'Azure OpenAI API key' -AsSecureString
@@ -29,7 +29,7 @@ Remove-Variable key
 
 After the run, clear the shell variable with `Remove-Item Env:AZURE_OPENAI_API_KEY`.
 
-Install Azure CLI separately from the application's Python virtual environment. Its Python package pins different Azure SDK versions. Put the standalone Azure CLI on PATH ahead of any CLI installed in the virtual environment. [Azure CLI for Windows](https://learn.microsoft.com/cli/azure/install-azure-cli-windows)
+`az login` is only needed when using keyless Entra authentication. If local `API_KEY` or `AZURE_OPENAI_API_KEY` authentication is configured, skip Azure CLI installation and sign-in. To use Entra authentication instead, install Azure CLI separately from the application's Python virtual environment; its Python package pins different Azure SDK versions. Put the standalone Azure CLI on PATH ahead of any CLI installed in the virtual environment. [Azure CLI for Windows](https://learn.microsoft.com/cli/azure/install-azure-cli-windows)
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt

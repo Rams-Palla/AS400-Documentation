@@ -505,8 +505,14 @@ def build_workflows(document, snapshot, discovery):
         kind = members[path]["kind"]
         ident = workflow_id(operation["id"] if operation else "shared", path)
         component = components.get(path, {})
-        prerequisites = [row for row in (operation or {}).get("relationships", [])
-                         if row["scope"] == "shared prerequisite"]
+        prerequisites = [{
+            "caller_path": row["caller"], "caller_line": row["line"],
+            "target_path": row["target"], "condition": row.get("condition"),
+            "condition_path": row["caller"] if row.get("condition") else None,
+            "condition_line": row.get("condition_line"), "relationship_role": row["role"],
+            "evidence": [{"path": row["caller"], "line": row["line"], "role": "caller invocation"}],
+            **({"basis": row["basis"]} if row.get("basis") else {}),
+        } for row in (operation or {}).get("relationships", []) if row["scope"] == "shared prerequisite"]
         dispatch = [row for row in (operation or {}).get("dispatch", []) if row["target"] == path]
         results = defaultdict(list)
         for result in result_sites(path, lines.get(path, ()), kind):

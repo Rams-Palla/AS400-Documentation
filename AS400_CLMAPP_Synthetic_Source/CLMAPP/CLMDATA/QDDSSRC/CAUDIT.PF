@@ -1,0 +1,10 @@
+     A                                      UNIQUE
+     A          R CAUDITR
+     A            REQID         12A
+     A            CLAIMID       12A
+     A            ACTION         2A
+     A            ACTOR          8A
+     A            EVENTDATE      8A
+     A            VERSION        5P 0
+     A            NOTE          30A
+     A          K REQID

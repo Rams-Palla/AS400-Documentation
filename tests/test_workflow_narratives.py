@@ -71,7 +71,10 @@ def test_independent_query_outputs_and_unverified_invocation():
 
 def test_verified_upstream_line_is_bound_separately_from_local_steps():
     flow = workflow("**free\nexec sql insert into ACCOUNT values (:id);\nreturn;")
-    flow["prerequisites"] = [{"caller": "ORCHESTRATOR", "line": 54}]
+    flow["prerequisites"] = [{"caller_path": "ORCHESTRATOR", "caller_line": 54,
+                              "target_path": "ACCESS_GATE", "relationship_role": "authorization dependency",
+                              "condition": "result='OK'", "condition_path": "ORCHESTRATOR", "condition_line": 54,
+                              "evidence": [{"path": "ORCHESTRATOR", "line": 54}]}]
     note = narrative(flow)
     note["prerequisites"] = [{"owner": "caller", "text": "The caller checks the actor's authority first.", "steps": [54]}]
     prepared = prepare_narrative(flow, note)

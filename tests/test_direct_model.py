@@ -34,6 +34,7 @@ def model_wire(monkeypatch, incomplete_responses):
     monkeypatch.delenv("AZURE_OPENAI_RESOURCE_ID", raising=False)
     monkeypatch.setenv("FOUNDRY_TPM_PER_LANE", "1000000000")
     monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("API_KEY", raising=False)
     for module in (agents, cli, rework, workflow):
         monkeypatch.setattr(module, "AGENT_RUNTIME", "direct")
     called = []
@@ -51,7 +52,8 @@ def model_wire(monkeypatch, incomplete_responses):
         assert request.method == "POST"
         assert str(request.url) == "https://example.services.ai.azure.com/openai/v1/responses"
         expected = "fixture-resource-key" if os.getenv("AZURE_OPENAI_API_KEY") else "fixture-access-token"
-        assert request.headers["authorization"] == f"Bearer {expected}"
+        if request.headers.get("authorization") != f"Bearer {expected}":
+            pytest.fail("Mock Azure request used unexpected credentials")
         payload = json.loads(request.content)
         assert payload["store"] is False
         assert "max_output_tokens" not in payload

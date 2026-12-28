@@ -1,0 +1,20 @@
+DOMAIN,CODE,DESCR
+ACTION,RG,Register loss
+ACTION,AS,Assess loss
+ACTION,RA,Reserve adjustment
+ACTION,PQ,Queue payment
+ACTION,PI,Issue payment
+ACTION,PV,Void pending payment
+ACTION,RC,Record recovery
+ACTION,NT,Add note
+ACTION,DO,Open diary
+ACTION,DC,Complete diary
+ACTION,CL,Close claim
+ACTION,RO,Reopen claim
+CLAIM,O,Open
+CLAIM,C,Closed
+PAY,P,Pending
+PAY,I,Issued
+PAY,V,Voided
+COV,COL,Collision
+COV,CMP,Comprehensive

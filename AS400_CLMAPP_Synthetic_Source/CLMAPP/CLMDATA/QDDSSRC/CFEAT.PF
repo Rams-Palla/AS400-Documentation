@@ -1,0 +1,11 @@
+     A                                      UNIQUE
+     A          R CFEATR
+     A            CLAIMID       12A
+     A            COVCODE        3A
+     A            GROSSAMT      13P 2
+     A            NETAMT        13P 2
+     A            RESAMT        13P 2
+     A            PAIDAMT       13P 2
+     A            RECAMT        13P 2
+     A          K CLAIMID
+     A          K COVCODE

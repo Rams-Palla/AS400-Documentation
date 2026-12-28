@@ -53,8 +53,19 @@ def assess(old, new, fixture):
                         errors.append(f"Expected benchmark {field} explanation missing: {pattern}.")
         if not note or errors:
             checked.append({"workflow": workflow["title"], "accepted": bool(note), "errors": errors})
-        if key not in old_workflows or any(workflow[field] != old_workflows[key][field] for field in
-                ("path", "operation", "module", "graph", "dispatch", "transaction", "prerequisites")):
+        def relationship_signature(item):
+            caller = item.get("caller_path", item.get("caller"))
+            line = item.get("caller_line", item.get("line"))
+            target = item.get("target_path", item.get("path"))
+            condition = item.get("condition")
+            return (caller, line, target, condition,
+                    item.get("condition_path", caller if condition else None), item.get("condition_line"),
+                    item.get("relationship_role", item.get("role")), item.get("basis"))
+        relation_changed = (key not in old_workflows or
+            sorted((relationship_signature(row) for row in workflow["prerequisites"]), key=str) !=
+            sorted((relationship_signature(row) for row in old_workflows[key]["prerequisites"]), key=str))
+        if key not in old_workflows or relation_changed or any(workflow[field] != old_workflows[key][field] for field in
+                ("path", "operation", "module", "graph", "dispatch", "transaction")):
             regressions.append(key)
     if old_workflows.keys() != workflows.keys():
         regressions.append("Changed workflow identities.")

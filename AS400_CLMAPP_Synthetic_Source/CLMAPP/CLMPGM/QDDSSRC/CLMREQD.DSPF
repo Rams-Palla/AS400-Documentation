@@ -1,0 +1,27 @@
+     A                                      DSPSIZ(24 80 *DS3)
+     A                                      CA03(03)
+     A          R REQREC
+     A                                  1  2'CLAIM REQUEST QUEUE - SANDBOX'
+     A                                  3  2'Request ID'
+     A            SRID          12A  B  3 25
+     A                                  4  2'Action'
+     A            SACT           2A  B  4 25
+     A                                  5  2'Claim ID'
+     A            SCID          12A  B  5 25
+     A                                  6  2'Policy ID'
+     A            SPID          12A  B  6 25
+     A                                  7  2'Event YYYYMMDD'
+     A            SDATE          8A  B  7 25
+     A                                  8  2'Expected version'
+     A            SVER           5S 0B  8 25
+     A                                  9  2'Amount'
+     A            SAMT          13S 2B  9 25
+     A                                 10  2'Payment / diary ID'
+     A            SPAY          12A  B 10 25
+     A                                 11  2'Approver'
+     A            SAP            8A  B 11 25
+     A                                 12  2'Note / reason'
+     A            STXT          30A  B 12 25
+     A                                 15  2'Result'
+     A            SMSG          40A  O 15 25
+     A                                 23  2'F3=Exit   Enter=Continue'

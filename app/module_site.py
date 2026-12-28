@@ -65,12 +65,13 @@ def complete_journey(journey):
 
 
 class BusinessSite:
-    def __init__(self, document, members, sources, graphs, render_graphs):
+    def __init__(self, document, members, sources, graphs, render_graphs, *, snapshot=None):
         self.doc = document
         self.members = members
         self.sources = sources
         self.graphs = graphs
         self.render_graphs = render_graphs
+        self.snapshot = snapshot
         self.pages = {}
         self.claims = {row["id"]: row for section in document["sections"] for row in section["claims"]}
         self.traces = {row["claim_id"]: row["evidence"] for row in document["traceability"]}
@@ -549,7 +550,8 @@ class BusinessSite:
                     workflows = [flow for flow in self.functional_workflows if flow["module"] == node.key]
                     if workflows:
                         data[topic] = paragraph("Each entry identifies the trigger and source-backed path for one operation.") + self.workflow_links(workflows)
-                        prerequisites = {(row["path"], row["caller"], row["line"]) for flow in workflows for row in flow["prerequisites"]}
+                        prerequisites = {(row["target_path"], row["caller_path"], row["caller_line"])
+                                         for flow in workflows for row in flow["prerequisites"]}
                         data[topic] += rows(["Shared prerequisite", "Executable source"],
                                             ([self.member(path), self.cite(caller, line)] for path, caller, line in sorted(prerequisites)))
                 diagram = self.picture(generated[topic], title, self.diagram_explanation(topic)) if topic in generated else ""
@@ -704,7 +706,8 @@ class BusinessSite:
             else:
                 overview += rows(["Entry trigger", "Business outcome"], [[" · ".join(workflow["triggers"]), workflow["outcome"] or "See source-supported exits"]])
             if not publication["preconditions"]:
-                overview += rows(["Prerequisite", "Shared processing source"], ([self.member(row["path"]), self.cite(row["caller"], row["line"])]
+                overview += rows(["Prerequisite", "Shared processing source"], ([self.member(row["target_path"]),
+                                                                                     self.cite(row["caller_path"], row["caller_line"])]
                                  for row in workflow["prerequisites"]))
             overview += list_items(workflow["limitations"])
             node.add(workflow["id"] + "_entry", "Entry and outcome", overview)
@@ -1198,13 +1201,15 @@ class BusinessSite:
 
     def add_business_rule_index(self, primary, technical):
         from .business_rules import BUSINESS, build_catalog
+        from .rule_correlations import insert_bindings
 
         operations = [op for op in self.operation_records.values() if "module_id" in op]
-        self.rule_catalog = build_catalog(self.doc, self.modules, operations, self.sources, self.members,
+        rule_inputs = {**self.doc, "_insert_bindings": insert_bindings(self.snapshot)}
+        self.rule_catalog = build_catalog(rule_inputs, self.modules, operations, self.sources, self.members,
                                           lambda path: file_key(path) + ".html",
                                           lambda path, line: f"{source_key(path)}.html#L{line}", self.claim_destinations)
         catalog = self.rule_catalog
-        if not catalog["rules"]:
+        if not catalog["rules"] and not catalog["program_observations"]:
             return
         page = self.page("business_rule_index", "Business Rule Index", primary)
         main_link = Link(page.url, page.title)
@@ -1218,7 +1223,7 @@ class BusinessSite:
 
         for rule in catalog["rules"]:
             business = rule["classification"] in BUSINESS
-            for module in rule["modules"] if business else []:
+            for module in rule["modules"] if business and rule["scope"] != "cross-cutting control" else []:
                 matching = [op for op in rule["operations"] if op["module"] == module["id"]]
                 for op in matching or [{"title": "Operation assignment unresolved", "url": None, "id": None}]:
                     labels = sorted({c["name"] for c in rule["capabilities"] if op["id"] in c["operations"] or not c["operations"]})
@@ -1226,7 +1231,9 @@ class BusinessSite:
                         groups[(module["name"], module["url"])][label][(op["title"], op["url"])].append(rule)
             for link in [*rule["modules"], *rule["operations"], *rule["workflows"], *rule["implementations"]]:
                 reverse[link["url"]][rule["id"]] = rule
-            if not business:
+            if rule["scope"] == "cross-cutting control":
+                groups[("Shared controls", None)]["Shared caller controls"][("", None)].append(rule)
+            elif not business:
                 section = "Unresolved findings" if rule["scope"] == "unresolved review" else "Technical and application controls"
                 groups[(section, None)][rule["scope"]][("", None)].append(rule)
             elif not rule["modules"]:
@@ -1251,9 +1258,17 @@ class BusinessSite:
                 node.add(key, title, rule_links(records.values()))
         page.add("business_rule_records", "Rule details and implementation evidence",
                  "".join(self.business_rule_record(rule) for rule in catalog["rules"]))
+        page.add("business_decision_aliases", "Previous decision references", "".join(
+            f'<p id="{legacy}">{Link(f"{page.url}#{canonical}", "Open canonical decision").html()}</p>'
+            for legacy, canonical in catalog.get("decision_aliases", {}).items()))
         page.add("business_rule_aliases", "Previous rule references", "".join(
             f'<p id="{legacy}">{Link(f"{page.url}#{canonical}", f"Open consolidated rule {canonical}").html()}</p>'
             for legacy, canonical in catalog["aliases"].items()))
+        page.add("program_rule_observations", "Program responsibility observations", "".join(
+            f'<h3 id="{esc(item["id"])}">{esc(item["title"])}</h3>' +
+            list_items([*(Link(f["url"], "Original program finding") for f in item["findings"] if f["url"]),
+                        *(Link(ref["first"], ref["path"]) for ref in item["evidence"])])
+            for item in catalog["program_observations"]))
         page.add("business_rule_catalog_assets", "Catalog and validation",
                  list_items([Link("business-rule-catalog.json", "Machine-readable catalog"),
                              Link("business-rule-validation.json", "Deterministic validation and unresolved findings"),
@@ -1279,9 +1294,9 @@ class BusinessSite:
                                ("outcome_reason", "Outcome evidence"), ("caller_effect", "Caller effect")):
                 body.append(f'<p><strong>{label}</strong></p><p data-rule-field="{decision["id"]}-{key}">'
                             f'{esc(decision[key])}</p>')
-            if decision["authored_outcome"] and decision["outcome_status"] == "source verified":
-                body.append(paragraph("Accepted finding context · " + decision["authored_outcome"]))
             body.append(list_items(Link(ref, "Verified finding source") for ref in decision["evidence"]) + "</div>")
+        body.append(list_items(Link(f'business_rule_index.html#{item["id"]}', item["condition"])
+                               for item in rule.get("decision_references", [])))
         body.extend([
             rows(["Implementation evidence", "Role", "First source line", "Last source line"],
                  ([Link(ref["member"], ref["path"]), ref["role"], Link(ref["first"], str(ref["start"])),
@@ -1533,6 +1548,58 @@ class BusinessSite:
     def structures(self, node):
         layouts = sorted(self.doc["record_layouts"], key=lambda row: (row["name"].casefold(), row["path"]))
         node.add("structure_list", "Data Structure List", self.record_listing(layouts) or paragraph(UNAVAILABLE))
+        dsi_links = [Link("dsi_data_dictionary.html", "Data Dictionary"),
+                     Link("dsi_interfaces.html", "Program and File Interface Reference"),
+                     Link("dsi_field_lineage.html", "Field-Level Lineage Explorer"),
+                     Link("data-structure-catalog.json", "Canonical data structure catalog"),
+                     Link("interface-catalog.json", "Canonical interface catalog"),
+                     Link("field-lineage.json", "Canonical field lineage"),
+                     Link("data-relationship-validation.json", "DSI validation and unresolved items")]
+        node.add("dsi_navigation", "Data and Interface Analysis", list_items(dsi_links))
+        dictionary = self.page("dsi_data_dictionary", "Data Dictionary", node)
+        structures = self.doc.get("data_structure_catalog", {}).get("structures", [])
+        dictionary.add("dsi_structures", "Declared Structures and Fields",
+                       rows(["Structure", "Kind", "Field", "Type", "Length", "Scale", "Declaration"],
+                            ([Link(f'{file_key(row["path"])}.html', row["name"]), row["kind"], field["name"],
+                              field.get("type") or "Not declared", field.get("length") or "Not declared",
+                              field.get("scale") or "—", self.cite(row["path"], field["evidence"]["line"])]
+                             for row in structures for field in row["fields"])))
+        dictionary.add("dsi_structures_without_fields", "Structures Without Extracted Fields",
+                       rows(["Structure", "Kind", "Source"],
+                            ([Link(f'{file_key(row["path"])}.html', row["name"]), row["kind"],
+                              self.cite(row["path"], row["line"])] for row in structures if not row["fields"])))
+        dictionary.add("dsi_data_graph", "Data Structure Relationships",
+                       self.picture("data-structures", "Declared data structure relationships"))
+        interfaces_page = self.page("dsi_interfaces", "Program and File Interface Reference", node)
+        interfaces = self.doc.get("interface_catalog", {}).get("interfaces", [])
+        interfaces_page.add("dsi_interface_rows", "Discovered Interfaces",
+                            rows(["Type", "Direction", "Caller / producer", "Target / structure", "Operation", "Mapping status", "Source"],
+                                 ([row.get("type"), row.get("direction") or "Unspecified",
+                                   self.member(row["caller"]) if row.get("caller") else ", ".join(
+                                       self.members[p]["member"] for p in row.get("producer_consumers", []) if p in self.members),
+                                   Link(f'{file_key(row.get("target_path", row.get("path")))}.html',
+                                        row.get("structure_name") or row.get("target_path") or row.get("path"))
+                                   if row.get("target_path", row.get("path")) in self.members else
+                                   row.get("structure_name") or row.get("target_name") or "Unresolved",
+                                   row.get("operation") or row.get("mechanism") or "—",
+                                   row.get("mapping_status") or "Structure declared; runtime mapping not established",
+                                   self.cite(row["path"], row["line"]) if row.get("path") else "Unavailable"]
+                                  for row in interfaces)))
+        interfaces_page.add("dsi_interface_limits", "Evidence and Runtime Limits",
+                             paragraph("Declarations and deterministic source references do not prove runtime execution. "
+                                       "Parameter mappings remain unresolved unless caller arguments and receiver declarations "
+                                       "can be structurally matched; field-name similarity is not used."))
+        lineage_page = self.page("dsi_field_lineage", "Field-Level Lineage Explorer", node)
+        mappings = self.doc.get("field_lineage", {}).get("mappings", [])
+        lineage_page.add("dsi_lineage_rows", "Source-Backed Field Uses",
+                         rows(["Field", "Structure", "Program", "Variable", "Flow", "Qualification", "Evidence"],
+                              ([Link(f'{file_key(row["source_member"])}.html', row["field"]),
+                                row["source_member"], self.member(row["program"]), row.get("variable") or "Not resolved",
+                                row["flow"], row["mapping_status"], self.cite(row["program"], row["program_line"])]
+                               for row in mappings)))
+        lineage_page.add("dsi_lineage_notice", "Lineage Scope",
+                         paragraph("Mappings represent explicit extracted field references. They are partial unless each "
+                                   "intermediate assignment, branch, interface boundary and destination is source-established."))
         self.assess(node, "structure_list", "Data Structure List", "structure_list", [], bool(layouts))
         index = self.page("structure_index", "Data Structure Index", node)
         index.add("alphabetical_structures", "Alphabetical Index", self.record_listing(layouts) or paragraph(UNAVAILABLE))
@@ -1787,14 +1854,15 @@ WARN_IF_UNDOCUMENTED = NO
         site_model["executable_responsibilities"] = site.canonical["components"]
         site_model["operation_aliases"] = site.operation_aliases
         site_model["supporting_definitions"] = definitions
-    if site.rule_catalog["rules"]:
+    if site.rule_catalog["rules"] or site.rule_catalog["program_observations"]:
         from .business_rules import validate_catalog
 
         assets["business-rule-catalog.json"] = encode(site.rule_catalog)
         assets["application-agnostic-audit.json"] = (ROOT / "blueprints/golden/application-agnostic-audit.json").read_bytes()
         assets["business-rule-validation.json"] = encode(validate_catalog(
             site.rule_catalog, site.doc["rules"], assets, site.sources, {m["id"] for m in site.modules},
-            {o["id"] for o in site.operation_records.values() if "module_id" in o}))
+            {o["id"] for o in site.operation_records.values() if "module_id" in o}, site.functional_workflows,
+            lambda path, line: f"{source_key(path)}.html#L{line}"))
         site_model["business_rule_index"] = site.rule_catalog["entry"]
     if site.functional_workflows:
         from .workflow_prerequisites import validate_publication
@@ -1831,7 +1899,8 @@ WARN_IF_UNDOCUMENTED = NO
         assets["workflow-contracts.json"] = encode(contracts)
         validation = validate_publication(site.workflow_projection, contracts["workflows"], site_model["functional_workflows"],
                                           assets, lambda path, line: f'{source_key(path)}.html#L{line}'
-                                          if line in site.sources.get(path, {}) else None)
+                                          if line in site.sources.get(path, {}) else None,
+                                          source_lines=site.sources)
         assets["workflow-prerequisite-validation.json"] = encode(validation)
     assets["site-model.json"] = encode(site_model)
     assets["site-contract.json"] = encode(CONTRACT)

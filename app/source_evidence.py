@@ -118,25 +118,60 @@ def normalize_caller_evidence(author, discovery, sources):
 
 
 class SourceEvidence:
+    @staticmethod
+    def current_policy_signature():
+        policy = os.getenv("IBMI_SQL_EVIDENCE_POLICY", "structured")
+        protected = os.getenv("IBMI_PROTECTED_LITERALS", "")
+        return digest(f"projected-source-v2:{policy}:{protected}".encode())
+
     def __init__(self, archive, discovery):
         if digest(archive) != discovery["archive_sha256"]:
             raise ValueError("Source archive does not match the discovery fingerprint.")
         self.archive_sha256 = discovery["archive_sha256"]
         self.policy = os.getenv("IBMI_SQL_EVIDENCE_POLICY", "structured")
-        protected = os.getenv("IBMI_PROTECTED_LITERALS", "")
-        self.policy_signature = digest(f"projected-source-v2:{self.policy}:{protected}".encode())
+        self.policy_signature = self.current_policy_signature()
         self.files = unpack(archive)
         self.metadata = manifest(self.files)
         self.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
         self.members = defaultdict(list)
         self.ids = {}
+        self._decoded_lines = {}
         for path, row in self.paths.items():
             self.ids[digest(path.encode())[:32]] = path
             self.members[row["member"].casefold()].append(path)
 
         self.spans = lru_cache(maxsize=128)(self._spans)
 
+    @classmethod
+    def from_cached_lines(cls, discovery, policy_signature, cached_lines):
+        """Create an evidence view from integrity-checked project-scoped file entries."""
+        if policy_signature != cls.current_policy_signature():
+            raise ValueError("Cached source evidence uses a different redaction policy.")
+        instance = cls.__new__(cls)
+        instance.archive_sha256 = discovery["archive_sha256"]
+        instance.policy = os.getenv("IBMI_SQL_EVIDENCE_POLICY", "structured")
+        instance.policy_signature = policy_signature
+        instance.files = {}
+        instance.metadata = {}
+        instance.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
+        if set(instance.paths) != set(cached_lines):
+            raise ValueError("Cached source member set does not match the discovery inventory.")
+        instance.members = defaultdict(list)
+        instance.ids = {}
+        instance._decoded_lines = {}
+        for path, row in instance.paths.items():
+            lines = tuple(cached_lines[path])
+            if (len(lines) != row["line_count"] or not all(isinstance(line, str) for line in lines)):
+                raise ValueError("Cached source line count does not match the discovery inventory.")
+            instance._decoded_lines[path] = lines
+            instance.ids[digest(path.encode())[:32]] = path
+            instance.members[row["member"].casefold()].append(path)
+        instance.spans = lru_cache(maxsize=128)(instance._spans)
+        return instance
+
     def lines(self, path):
+        if path in self._decoded_lines:
+            return self._decoded_lines[path]
         row = self.paths[path]
         raw = self.files[path]
         if digest(raw) != row["sha256"]:
@@ -147,7 +182,8 @@ class SourceEvidence:
         lines = body.splitlines()
         if len(lines) != row["line_count"]:
             raise ValueError("Decoded source line count does not match the inventory.")
-        return lines
+        self._decoded_lines[path] = tuple(lines)
+        return self._decoded_lines[path]
 
     def _spans(self, path):
         lines = self.lines(path)
