@@ -1,10 +1,10 @@
 # AS400 Documentation CLI
 
-The CLI snapshots an approved IBM i source export and generates a searchable Doxygen business reference with Graphviz diagrams, source links and a downloadable ZIP. It stops at a version-specific SME review gate. CLMAPP is the supplied synthetic benchmark. [Business-module site contract](docs/business-module-reference.md)
+The CLI snapshots an approved IBM i source export and generates a searchable Doxygen business reference with Graphviz diagrams, source links and a downloadable ZIP. A3 first writes one consolidated `.dox` file and waits for SME review before Doxygen runs; the rendered draft then uses the existing version-specific review gate. CLMAPP is the supplied synthetic benchmark. [Business-module site contract](docs/business-module-reference.md)
 
 ## Current local review draft
 
-[Open IBM i Documentation revision 8 on port 8030](http://127.0.0.1:8030/). This direct-mode review draft uses the VM folder `/home/azureuser/AS400-Documentation/sourcefiles`, fetched over verified OpenSSH/SFTP, and preserves the A1/A2/A3 Azure OpenAI `gpt-5-mini` assignments.
+[Open the published AS400Documentation revision 2 on port 8030](http://127.0.0.1:8030/). This direct-mode release was generated from the VM folder `/home/azureuser/AS400-Documentation/sourcefiles`, fetched over verified OpenSSH/SFTP, with A1/A2/A3 on Azure OpenAI `gpt-5-mini`.
 
 To reopen the saved draft when the viewer is stopped, run:
 
@@ -12,16 +12,24 @@ To reopen the saved draft when the viewer is stopped, run:
 $env:APP_MODE = 'local'
 $env:AGENT_RUNTIME = 'direct'
 $env:APP_DATA = '.runtime/hybrid-reconciliation-eadeb7e3fa9d4ba0adbe30664ae75d7b'
-$project = '03510ce3c9db46c294f9598fc883ba44'
-$revision = 8
+$project = '5e02e369072d400da61d49782e5cb2d9'
 $viewerPort = 8030
-# Remote source snapshot, checkpoints, run state and saved bundles are under this APP_DATA directory.
-.\.venv\Scripts\python.exe -m app.cli serve $project --draft $revision --port $viewerPort
+# Source snapshot, checkpoints, run state and saved bundles for this run are under this APP_DATA directory.
+.\.venv\Scripts\python.exe -m app.cli serve $project --port $viewerPort
 ```
 
-The source snapshot contains 134 files. Discovery and its decoded source-member cache completed before A1/A2 analysis. The current revision 8 draft is awaiting SME review.
+Run `18da10777f49467fad1acb7a3b60f42d` contains 134 source files. Discovery, A1/A2 analysis, A3 documentation, evidence validation and assembly completed. Revision 2 was approved and published. Quality summary: 98.1% source coverage, 100% verified citations, score 95.5%; some quality gates still report unmet findings.
 
-The pipeline now keeps project-scoped, compressed decoded source-member caches and exact-input A1/A2/A3 phase checkpoints in the artifact store. Cache identities include source and implementation fingerprints, evidence policy, model deployment and prompt/template inputs; cache hits are visible in phase metrics. Source cache entries contain source text and have the same project-scoped access boundary as the original export. [Checkpoint and cache design](docs/architecture.md)
+The pipeline now keeps project-scoped, compressed decoded source-member caches and exact-input A1/A2/A3 phase checkpoints in the artifact store. Cache identities include source and implementation fingerprints, evidence policy, model deployment and prompt/template inputs; cache hits are visible in phase metrics. Source cache entries contain source text and have the same project-scoped access boundary as the original export. Per-run Doxygen workspaces are retained at `.runtime/package-work/run-<run-id>-revision-<revision>` and include the `.dox` inputs and renderer outputs. Starting a subsequent CLI run removes retained workspaces for runs that are no longer active. [Checkpoint and cache design](docs/architecture.md)
+
+For each A1/A2 source batch, the analysis output includes a per-agent file ledger with every discovered evidence member, file status, submitted line ranges and batch identifiers; A2's ledger is in its `A2-data.json` artifact. The read-only execution trace joins these records to phase artifact references without storing prompts or private reasoning. A3 reads reusable section-specific instructions and acceptance criteria from `blueprints/agents/A3/section-prompts.json`. Doxygen consumes one `doxygen-input/documentation.dox` file containing the complete page set. The generated `doxygen-page-map.json` maps every documentation page back to that file.
+
+Inspect a saved run's execution metadata with `trace`. Compare candidate and reference bundles only when their embedded source hashes match using `compare-docs`; its report measures coverage overlap and does not certify semantic correctness.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.cli trace $project
+.\.venv\Scripts\python.exe -m app.cli compare-docs candidate.zip reference.zip --output comparison.json
+```
 
 ## Local POC
 
@@ -45,12 +53,12 @@ The CLI can fetch a configured remote folder over OpenSSH/SFTP, validate and sna
 For the `brandnew-AS400` VM, the supplied connection uses port `443`, account `azureuser`, and remote folder `/home/azureuser/AS400-Documentation/sourcefiles`. Use the public VM address when running from this workstation, and set the identity path to `C:/AS400/brandnew-AS400_key.pem`. After adding a verified known-hosts file path, run:
 
 ```powershell
-\.\.venv\Scripts\python.exe -m app.cli run-remote --name 'IBM i Documentation' --interactive --port 8030 --timeout 14400
+.\.venv\Scripts\python.exe -m app.cli run-remote --name 'IBM i Documentation' --interactive --port 8030 --timeout 14400
 ```
 
 The SSH key is used only by the CLI to stage the folder. The pipeline snapshots it into the project artifact store before processing, so the worker does not need a live SSH connection.
 
-At the review prompt, open the draft at [http://127.0.0.1:8030/](http://127.0.0.1:8030/). Enter `approve` after reviewing the draft and `proceed` to publish it. The same URL serves the release while the command remains open. Other choices include `reject` with a reason, `revise rules` to rewrite and review only Business rules and processing logic, `rerun discovery` to rerun an earlier phase, and `leave` to save the checkpoint. Continue a saved run with `resume $project --interactive --port $viewerPort --timeout 14400`. An interrupted or timed-out wait retains its project and artifacts.
+After A3, the CLI prints the consolidated `.dox` path and SHA-256 and pauses with `approve / leave`. Review or edit that file, then enter `approve` (or use `approve $project --revision <revision> --dox-file <path>` in a separate terminal). Doxygen then runs from those exact approved bytes, without rerunning A1, A2 or A3. After the HTML draft is ready, open it at [http://127.0.0.1:8030/](http://127.0.0.1:8030/) and enter `approve` for the existing rendered-draft gate, then `proceed` to publish. The same URL serves the release while the command remains open. Other choices include `reject` with a reason, `revise rules` to rewrite and review only Business rules and processing logic, `rerun discovery` to rerun an earlier phase, and `leave` to save the checkpoint. Continue a saved run with `resume $project --interactive --port $viewerPort --timeout 14400`. An interrupted or timed-out wait retains its project and artifacts.
 
 The manual includes a feature index, linked functional units and rules, field-level DDS and SQL declarations, consolidated relationship views, and archived source excerpts at cited lines. The ZIP contains those excerpts, so distribute it with the same access controls as the export. Each Golden Template includes a content contract and an illustrative sample as input to A3.
 
@@ -65,6 +73,7 @@ Omit `--interactive` to keep the separate commands and machine-readable output.
 ```powershell
 $project = '<project-id-from-run>'
 .\.venv\Scripts\python.exe -m app.cli status $project
+.\.venv\Scripts\python.exe -m app.cli approve $project --revision 1 --dox-file .runtime\package-work\run-<run-id>-revision-1\doxygen-input\documentation.dox
 .\.venv\Scripts\python.exe -m app.cli export $project draft-v1.zip --draft 1
 .\.venv\Scripts\python.exe -m app.cli approve $project --revision 1
 .\.venv\Scripts\python.exe -m app.cli publish $project

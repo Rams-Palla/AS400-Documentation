@@ -21,7 +21,7 @@ from .intake import snapshot
 from .review import read_packet
 from .store import Conflict, get_store
 from .workflow import (PHASES, add_run, add_source, command, current, local_tick, new_project, read_json,
-                       run_agent_runtime, set_dispatch)
+                       execution_trace, run_agent_runtime, set_dispatch)
 
 
 @contextmanager
@@ -101,6 +101,10 @@ def start(store, args, actor):
     staged = add_source(store, project_id, name, data, origin, actor)
     project = add_run(store, project_id, [], actor, source_sha=staged["source"]["sha256"])
     run_id = current(project)["id"]
+    from .assembly import cleanup_package_work
+    active_run_ids = {active["id"] for item in store.list() if (active := current(item))
+                      and active["status"] in {"queued", "running"}}
+    cleanup_package_work(active_run_ids)
     print(f"as400: project {project_id}, run {run_id}", file=sys.stderr, flush=True)
     dispatch(store, project_id, run_id)
     return wait_run(store, project_id, args.timeout)
@@ -158,6 +162,18 @@ def decision(store, project, args, actor):
             key = f'{project["id"]}/{run["id"]}/recovery/{digest(raw)}.json'
             store.put(key, raw)
             payload["preservation_key"] = key
+    elif args.command == "approve" and run["status"] == "awaiting_dox_review":
+        review = run.get("artifacts", {}).get("assembly", {}).get("runtime", {}).get("dox_review", {})
+        path = getattr(args, "dox_file", None) or review.get("path")
+        if not path:
+            raise Conflict("The prepared consolidated Doxygen source path is unavailable; pass --dox-file.")
+        data = Path(path).read_bytes()
+        from .store import digest
+        sha = digest(data)
+        key = f'{project["id"]}/{run["id"]}/v{revision}/dox-approved/{sha}.dox'
+        store.put(key, data)
+        payload.update(action="approve", expected_revision=getattr(args, "revision", None) or revision,
+                       dox_key=key, dox_sha256=sha)
     else:
         payload.update(action=args.command, expected_revision=getattr(args, "revision", None) or revision)
     return submit_decision(store, project, args.timeout, payload)
@@ -214,6 +230,7 @@ def interactive_run(store, project, args, actor):
             return int(status == "dispatch_failed")
         options = {
             "awaiting_review": "approve / reject / revise SECTION / rerun PHASE / leave",
+            "awaiting_dox_review": "approve / leave",
             "awaiting_publication": "proceed / leave",
             "failed": "retry / leave",
             "rejected": "revise SECTION / rerun PHASE / leave",
@@ -221,6 +238,9 @@ def interactive_run(store, project, args, actor):
         if status not in options:
             show(project)
             return 1
+        if status == "awaiting_dox_review":
+            review = run.get("artifacts", {}).get("assembly", {}).get("runtime", {}).get("dox_review", {})
+            print(f"Consolidated Doxygen source: {review.get('path', '(path unavailable)')}  SHA256 {review.get('sha256', '(unknown)')}", flush=True)
         preview = draft_preview(store, run, args.port) if args.port and status == "awaiting_review" and phase == "assembly" else nullcontext()
         try:
             with preview:
@@ -252,6 +272,15 @@ def interactive_run(store, project, args, actor):
                 payload = {"action": "record_rejection", "phase": None}
             elif action == "revise":
                 payload = {"action": "rerun", "phase": "documentation", "section": target}
+            elif action == "approve" and status == "awaiting_dox_review":
+                review = run.get("artifacts", {}).get("assembly", {}).get("runtime", {}).get("dox_review", {})
+                path = Path(review["path"])
+                data = path.read_bytes()
+                from .store import digest
+                sha = digest(data)
+                key = f'{project["id"]}/{run["id"]}/v{run["revision"]}/dox-approved/{sha}.dox'
+                store.put(key, data)
+                payload = {"action": "approve", "phase": None, "dox_key": key, "dox_sha256": sha}
             else:
                 payload = {"action": "publish" if action == "proceed" else action,
                            "phase": target if action == "rerun" else None}
@@ -284,6 +313,10 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("check-model", aliases=["check-foundry"], help="Verify Azure model access with a live call per role")
+    compare = commands.add_parser("compare-docs", help="Compare two documentation bundles generated from the same source")
+    compare.add_argument("candidate", type=Path)
+    compare.add_argument("reference", type=Path)
+    compare.add_argument("--output", type=Path, help="Write the JSON assessment to a new file")
     run = commands.add_parser("run", help="Snapshot a local or mapped directory or ZIP, and run to the next gate")
     run.add_argument("source", type=Path)
     run.add_argument("--project")
@@ -305,15 +338,18 @@ def parser():
     for name in ("destination", "identity", "known-hosts"):
         stage.add_argument("--" + name, type=Path, required=True)
     stage.add_argument("--port", type=int, default=22)
-    for name in ("status", "resume", "approve", "publish", "cancel", "retry", "feedback", "address", "rerun",
+    for name in ("status", "trace", "resume", "approve", "publish", "cancel", "retry", "feedback", "address", "rerun",
                  "export", "serve", "attachment"):
         sub = commands.add_parser(name)
         sub.add_argument("project")
         sub.add_argument("--timeout", type=int, default=900)
         if name == "approve":
             sub.add_argument("--revision", required=True, type=int)
+            sub.add_argument("--dox-file", type=Path, help="Review and approve a consolidated Doxygen source file")
         if name == "feedback":
             sub.add_argument("file", type=Path)
+        if name == "trace":
+            sub.add_argument("--run-id")
         if name == "address":
             sub.add_argument("item")
             sub.add_argument("--change-ref", required=True)
@@ -355,6 +391,14 @@ def main(argv=None):
     args = cli.parse_args(argv)
     actor = getpass.getuser()
     try:
+        if args.command == "compare-docs":
+            from .benchmark import compare_files
+            result = json.dumps(compare_files(args.candidate, args.reference), indent=2)
+            if args.output:
+                write_new(args.output, result.encode("utf-8"))
+            else:
+                print(result)
+            return 0
         if args.command in {"check-model", "check-foundry"}:
             if MODE != "local" or AGENT_RUNTIME != "direct":
                 raise Conflict("Use APP_MODE=local and AGENT_RUNTIME=direct for the model check.")
@@ -370,6 +414,9 @@ def main(argv=None):
         if args.command == "list":
             print(json.dumps([{"project": p["id"], "name": p["name"],
                                "status": (current(p) or {}).get("status")} for p in store.list()], indent=2))
+            return 0
+        if args.command == "trace":
+            print(json.dumps(execution_trace(store, store.get(args.project), args.run_id), indent=2))
             return 0
         if args.command in {"run", "run-remote"}:
             if args.port and not args.interactive:

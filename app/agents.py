@@ -342,7 +342,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
     lifecycle = assets[3]
     default_schema = output_contract(agent_id, sources is not None)
     totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": None,
-              "model": settings["primary"], "cache_hits": 0}
+              "model": settings["primary"], "cache_hits": 0, "execution_events": [],
+              "tool_invocations": 0, "tool_call_details": [], "source_tool_reads": []}
     rate = lane_rate if lane_rate is not None else int(os.getenv("FOUNDRY_TPM_PER_LANE", "18000"))
     if rate < 1:
         raise ValueError("Model token pacing must be positive.")
@@ -365,12 +366,22 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                 if name in payload:
                     payload[name] = redact_record(payload[name])
             payload_bytes = encode(payload)
+            evidence_refs = [{key: ref[key] for key in ("id", "path", "start", "end") if key in ref}
+                             for ref in context.evidence]
+            activity = {"batch": str(batch_number), "agent": agent_id,
+                        "sections": list(context.sections), "scope": context.scope[:500],
+                        "input": {"sha256": digest(payload_bytes), "evidence_count": len(evidence_refs),
+                                  "evidence_refs": evidence_refs}}
+            response_key = None
             if cache:
                 store, folder = cache
                 inputs = [agent_id, "direct", "provider-token-limits", settings, schema.model_json_schema(), payload]
                 prompt_files = [ROOT / "app" / name for name in ("agent_runner.py", "direct.py")]
                 prompt_signature = digest(encode([(path.name, digest(path.read_bytes())) for path in prompt_files]))
                 inputs += ["request-prompt-code-v1", prompt_signature]
+                if agent_id == "A3":
+                    section_prompts = BLUEPRINT / "agents" / "A3" / "section-prompts.json"
+                    inputs += ["a3-section-prompts-v1", digest(section_prompts.read_bytes())]
                 if sources is not None:
                     inputs += ["source-v1", sources.archive_sha256, sources.policy_signature, assets]
                     if agent_id == "A3":
@@ -381,9 +392,16 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                 fingerprint = digest(encode(inputs))
                 key = f"{folder}/{agent_id}/{fingerprint}.json"
                 if store.exists(key):
-                    outputs.append(schema.model_validate_json(store.read(key)).model_dump())
+                    cached = schema.model_validate_json(store.read(key)).model_dump()
+                    output_refs = sorted({evidence_id for claim in cached.get("claims", [])
+                                          for evidence_id in claim.get("evidence", [])})
+                    totals["execution_events"].append({**activity, "status": "response_cache_hit",
+                        "response_cache_ref": key, "output_claim_count": len(cached.get("claims", [])),
+                        "output_evidence_ids": output_refs, "tool_invocations": []})
+                    outputs.append(cached)
                     totals["cache_hits"] += 1
                     continue
+                response_key = key
             if agent is None:
                 agent = await resources.enter_async_context(DirectAgent(agent_id, settings))
             estimate = ceil(len(payload_bytes) / 3)
@@ -400,6 +418,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                     primary = [ref for ref in context.evidence if ref["path"] == context.scope]
                     additional = [ref for ref in context.evidence if ref["path"] != context.scope]
                     if len(primary) < 2:
+                        totals["execution_events"].append({**activity, "status": "failed",
+                                                            "error_type": type(exc).__name__})
                         raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
                     midpoint = len(primary) // 2
                     for suffix, spans in (("b", primary[midpoint:]), ("a", primary[:midpoint])):
@@ -408,6 +428,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                         child = context.model_copy(update={"evidence": [*spans, *additional], "static_hints": hints})
                         pending.appendleft((f"{batch_number}{suffix}", child))
                     totals["split_batches"] = totals.get("split_batches", 0) + 1
+                    totals["execution_events"].append({**activity, "status": "split_for_retry",
+                                                        "error_type": type(exc).__name__})
                     record("agent.split_batches", 1, {"agent": agent_id}, kind="counter")
                     continue
                 if isinstance(exc, (StructuredOutputError, ModelInvocationTimeout)) and agent_id == "A3" and len(context.claims) > 1:
@@ -418,14 +440,20 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                             ref for ref in context.evidence if ref["id"] in ids]})
                         pending.appendleft((f"{batch_number}{suffix}", child))
                     totals["split_batches"] = totals.get("split_batches", 0) + 1
+                    totals["execution_events"].append({**activity, "status": "split_for_retry",
+                                                        "error_type": type(exc).__name__})
                     record("agent.split_batches", 1, {"agent": agent_id}, kind="counter")
                     continue
                 if allow_partial and isinstance(exc, (StructuredOutputError, ModelInvocationTimeout)):
                     totals["unresolved_batches"] = totals.get("unresolved_batches", 0) + 1
+                    totals["execution_events"].append({**activity, "status": "unresolved",
+                                                        "error_type": type(exc).__name__})
                     outputs.append({"claims": [], "gaps": [
                         f"{agent_id} could not finish a scoped refinement for {context.scope} ({type(exc).__name__})."],
                         **({"dependencies": []} if agent_id in {"A1", "A2"} else {})})
                     continue
+                totals["execution_events"].append({**activity, "status": "failed",
+                                                    "error_type": type(exc).__name__})
                 raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
             remaining = request_started + 60 * (result.input_tokens + result.output_tokens) / rate
             totals["requests"] += 1
@@ -433,11 +461,18 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             totals["model"] = result.model
             totals["input_tokens"] += result.input_tokens
             totals["output_tokens"] += result.output_tokens
+            totals["tool_invocations"] += len(result.tool_calls)
+            totals["tool_call_details"].extend(result.tool_calls)
+            totals["source_tool_reads"].extend(call for call in result.tool_calls if call["tool"] == "read_source")
             value = schema.model_validate(result.data).model_dump()
             if canonical or narratives:
                 value = redact_record(value)
                 if cache:
                     store.put(key, encode(value))
+                totals["execution_events"].append({**activity, "status": "completed",
+                    "response_cache_ref": response_key, "output_sha256": digest(encode(value)),
+                    "output_claim_count": len(value.get("claims", [])),
+                    "tool_invocations": result.tool_calls})
                 outputs.append(value)
                 continue
             for name in ("claims", "gaps", "issues", "verdicts"):
@@ -452,6 +487,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                 pending.appendleft((f"{batch_number}r", context.model_copy(update={
                     "feedback": f"{context.feedback}\n{correction}".strip()})))
                 totals["scope_retries"] = totals.get("scope_retries", 0) + 1
+                totals["execution_events"].append({**activity, "status": "scope_retry",
+                    "output_claim_count": len(value.get("claims", [])), "tool_invocations": result.tool_calls})
                 continue
             if sources is not None and agent_id in {"A1", "A2"}:
                 primary = {item["id"] for item in context.evidence if item["path"] == context.scope}
@@ -469,6 +506,12 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             value["claims"] = accepted
             if cache and not discarded_all:
                 store.put(key, encode(value))
+            output_evidence = sorted({evidence_id for row in [*value["claims"], *value.get("dependencies", [])]
+                                      for evidence_id in row.get("evidence", [])})
+            totals["execution_events"].append({**activity, "status": "completed",
+                "response_cache_ref": response_key, "output_sha256": digest(encode(value)),
+                "output_claim_count": len(value["claims"]), "output_evidence_ids": output_evidence,
+                "tool_invocations": result.tool_calls})
             outputs.append(value)
     apply_cost(agent_id, totals)
     return outputs, totals, lifecycle["schema_version"]
@@ -783,6 +826,8 @@ def add_metrics(totals, extra):
     for key, value in extra.items():
         if key == "concurrency":
             totals[key] = max(totals.get(key, 1), value)
+        elif key in {"execution_events", "tool_call_details", "source_tool_reads"} and isinstance(value, list):
+            totals.setdefault(key, []).extend(value)
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             totals[key] = (totals.get(key) or 0) + value
 
@@ -1597,6 +1642,10 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
     result["metrics"] = {**totals, "targeted_reanalysis": refinement_metrics, "agent": agent_id, "blueprint": profile["version"], "schema": schema_version,
                          "runtime": DIRECT_RUNTIME if AGENT_RUNTIME == "direct" else "Deterministic local runner",
                          "duration_ms": round((time.monotonic() - started) * 1000)}
+    if sources is not None and agent_id in {"A1", "A2"}:
+        from .source_coverage import source_processing_report
+        result["metrics"]["source_processing"] = source_processing_report(
+            agent_id, sources, result, totals.get("execution_events", []))
     if agent_id == "A3" and section is None and application_scope and sources is not None and AGENT_RUNTIME == "direct":
         canonical = refine_operations(discovery, result, feedback, cache, sources, application_scope, prior,
                                       require_operations=False)

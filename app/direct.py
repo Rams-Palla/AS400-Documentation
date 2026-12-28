@@ -37,6 +37,7 @@ class InvocationResult(BaseModel):
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
     source_reads: list[str] = Field(default_factory=list)
+    tool_calls: list[dict] = Field(default_factory=list)
     structured_attempts: int = Field(default=1, ge=1)
 
 

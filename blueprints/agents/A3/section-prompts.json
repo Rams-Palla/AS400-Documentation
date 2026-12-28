@@ -1,0 +1,58 @@
+{
+  "schema": "a3-section-prompts/v1",
+  "version": "1.0",
+  "sections": {
+    "overview": {
+      "instructions": "Explain the application's evidenced purpose, actors, boundaries, major capabilities, and supported entry and exit points. Keep this an integrated orientation rather than a list of source members.",
+      "acceptance_criteria": ["Every behavior statement is tied to supplied evidence.", "Separate known interfaces and environment boundaries from runtime assumptions.", "Avoid field catalogs, build instructions, and unsupported production claims."]
+    },
+    "inventory": {
+      "instructions": "Describe the exported object and member inventory, including kind, path, source area, and evidence-supported role. Distinguish source members from fixtures, examples, manifests, and operational notes.",
+      "acceptance_criteria": ["Names and kinds match the export inventory.", "Do not infer runtime use from presence alone.", "Identify missing or excluded material explicitly."]
+    },
+    "architecture": {
+      "instructions": "Describe source-supported components, entry points, dependencies, and data or control boundaries. Explain the direction and evidence for each relationship.",
+      "acceptance_criteria": ["Cite both ends of a relationship when available.", "Label unresolved dynamic or environment-bound links.", "Keep architectural descriptions distinct from unverified deployment topology."]
+    },
+    "programs": {
+      "instructions": "Write cohesive, member-specific maintenance walkthroughs in source order. Cover entry conditions, ordered work, branches, data effects, successful continuation, and exceptional exits where present.",
+      "acceptance_criteria": ["Use exact direct implementation ranges for each consequential behavior.", "Keep similar members separate unless the source proves a shared implementation.", "State gaps instead of inventing omitted steps or runtime behavior."]
+    },
+    "rules": {
+      "instructions": "Document each distinct business decision separately with its actual condition, action, result, and maintenance consequence. Separate business policy from technical validation and control flow.",
+      "acceptance_criteria": ["Each rule has narrow source evidence for the decision.", "Distinct branch outcomes remain distinct.", "Do not derive policy from sample data, names, or declarations alone."]
+    },
+    "structures": {
+      "instructions": "Explain source-declared records, copybooks, fields, keys, types, lengths, scale, and interface layouts. Distinguish declarations from proven runtime access or referential constraints.",
+      "acceptance_criteria": ["Preserve declared names and numeric precision accurately.", "Identify the declaration source and relevant binding evidence.", "Mark unsupported relationships and runtime bindings unresolved."]
+    },
+    "database": {
+      "instructions": "Describe evidenced file and SQL operations, predicates, joins, transactions, diagnostics, and data movement. Associate each statement with its correct source origin and control-flow path.",
+      "acceptance_criteria": ["Cite the statement and relevant guard or result path.", "Separate declared constraints from code-enforced behavior.", "Do not infer commit, rollback, or successful persistence beyond evidence."]
+    },
+    "dependencies": {
+      "instructions": "Document static and dynamic calls, data dependencies, and export-resolved targets. Preserve unresolved names where library lists, overrides, or runtime binding are required.",
+      "acceptance_criteria": ["State relationship direction and category.", "Use source-backed call or data references.", "Do not turn an unresolved name into a confirmed target."]
+    },
+    "batch": {
+      "instructions": "Describe batch steps, job submission, scheduling commands, restart and recovery logic only when they appear in source or supplied operational evidence.",
+      "acceptance_criteria": ["Separate command construction from proof of execution.", "Keep scheduler configuration and runtime state explicitly unverified when absent.", "Trace success and error handling to their source branches."]
+    },
+    "interfaces": {
+      "instructions": "Describe inbound and outbound interfaces, invocation direction, parameter or record boundaries, transformations, and error paths supported by source.",
+      "acceptance_criteria": ["Distinguish declarations, call sites, and observed data flow.", "Do not infer parameter direction from writable declarations alone.", "Trace each stated transformation to source evidence."]
+    },
+    "screens": {
+      "instructions": "Explain screen or display-file fields, user input, validation, actions, and returned outcomes that are tied to program logic.",
+      "acceptance_criteria": ["Connect display declarations to actual reads or writes when present.", "Keep UI behavior limited to source-supported interactions.", "Include relevant validation and failure branches."]
+    },
+    "security": {
+      "instructions": "Describe explicit authorization checks, protected operations, access decisions, and security-relevant configuration evidenced by source.",
+      "acceptance_criteria": ["Cite the guard and the controlled operation.", "Avoid broad security claims from a single unrelated check.", "Mark effective authorities and external profile settings runtime-unverified unless exported evidence establishes them."]
+    },
+    "risks": {
+      "instructions": "Report evidence gaps, unresolved dependencies, and runtime or operational assumptions that materially limit maintenance conclusions.",
+      "acceptance_criteria": ["Tie each risk to a missing or uncertain evidence boundary.", "Do not repeat established behavior as a risk.", "Separate missing source, insufficient evidence, and SME or runtime confirmation needs."]
+    }
+  }
+}

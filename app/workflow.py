@@ -118,12 +118,13 @@ def start_step(store, project_id, run_id):
         run["error"] = None
         run["attempt"] += 1
         event(run, "phase_started", phase=PHASES[run["phase"]], attempt=run["attempt"],
-              revision=run["revision"])
+              revision=run["revision"], stage=run.get("assembly_stage"))
     p = store.edit(project_id, change)
     run = by_run(p, run_id)
     if current(p)["id"] == run_id and run["status"] == "running":
         return {"project_id": project_id, "run_id": run_id, "phase": PHASES[run["phase"]],
-                "revision": run["revision"], "attempt": run["attempt"]}
+                "revision": run["revision"], "attempt": run["attempt"],
+                **({"stage": run["assembly_stage"]} if PHASES[run["phase"]] == "assembly" and run.get("assembly_stage") else {})}
     return None
 
 
@@ -132,7 +133,23 @@ def read_json(store, key):
 
 
 def phase_key(task):
-    return f'{task["project_id"]}/{task["run_id"]}/v{task["revision"]}/{task["phase"]}/{task["attempt"]}'
+    key = f'{task["project_id"]}/{task["run_id"]}/v{task["revision"]}/{task["phase"]}/{task["attempt"]}'
+    return key + (f'/{task["stage"]}' if task.get("stage") else "")
+
+
+def phase_activity_key(task, event, agent=None):
+    role = agent or "phase"
+    return f'{phase_key(task)}/activity/{role}/{event}.json'
+
+
+def write_phase_activity(store, task, event, *, agent=None, **detail):
+    value = {"schema": "phase-activity/v1", "event": event, "time": timestamp(),
+             "project_id": task["project_id"], "run_id": task["run_id"], "phase": task["phase"],
+             "revision": task["revision"], "attempt": task["attempt"], "stage": task.get("stage"),
+             "agent": agent, **detail}
+    key = phase_activity_key(task, event, agent)
+    store.put(key, encode(value))
+    return key
 
 
 def get_input(store, run, phase):
@@ -189,6 +206,17 @@ def run_cached_agent(store, key, run, agent, produce):
 
 
 def execute(store, task, agent=None):
+    try:
+        return _execute(store, task, agent)
+    except Exception as exc:
+        try:
+            write_phase_activity(store, task, "failed", agent=agent, error=error_code(exc))
+        except Exception:
+            pass
+        raise
+
+
+def _execute(store, task, agent=None):
     phase = task["phase"]
     base = phase_key(task)
     output_key = base + (f"/{agent}.json" if agent else "/result.json")
@@ -208,6 +236,12 @@ def execute(store, task, agent=None):
         if run.get("analysis_input") == "source-v1":
             from .source_cache import load_source_evidence
             sources, source_cache_metrics = load_source_evidence(store, task["project_id"], run["source"], discovery)
+    input_refs = {name: item["key"] for name, item in run.get("artifacts", {}).items()}
+    input_refs["source_snapshot"] = run["source"]["key"]
+    if source_cache_metrics and source_cache_metrics.get("index_key"):
+        input_refs["decoded_source_cache"] = source_cache_metrics["index_key"]
+    write_phase_activity(store, task, "started", agent=agent, input_refs=input_refs,
+                         source_sha256=run["source"]["sha256"], runtime=run_agent_runtime(run))
     started = time.monotonic()
     cache = (store, f'{task["project_id"]}/analysis-cache')
     feedback = "\n".join(text for phase_name, text in run["feedback"].items()
@@ -296,42 +330,61 @@ def execute(store, task, agent=None):
         runtime = result["metrics"]
     elif phase == "assembly":
         snapshot = sources or SourceEvidence(store.read(run["source"]["key"]), discovery)
-        analysis = get_input(store, run, "analysis")
-        provenance = {"run_id": run["id"], "revision": run["revision"], "source_name": run["source"]["name"],
-                      "snapshot_files": run["source"]["files"], "runtime": run_agent_runtime(run),
-                      "source_uploaded": run["source"]["uploaded"], "sme_status": "pending"}
-        author = get_input(store, run, "documentation")
-        evidence = get_input(store, run, "evidence")
-        selected = run.get("documentation_rework", {})
-        previous = None
-        if sources is not None and selected.get("section") in {"material-gaps", "calculation-gaps", "operation-ownership", "workflow-narratives"} and selected.get("preservation_key"):
-            from .semantic_recovery import carry_previous
-            previous = read_json(store, selected["preservation_key"])
-            restored, recovery = carry_previous(author["claims"], previous, sources)
-            if restored:
-                author = {**author, "claims": [*author["claims"], *restored]}
-                evidence = local_review(discovery, author, sources)
-            provenance["historical_citation_recovery"] = recovery
-        result = assemble(project, discovery, author, evidence, sources, snapshot, provenance=provenance, analysis=analysis,
-                          previous=previous)
-        result["quality"]["evidence_validation"] = run["artifacts"]["evidence"]["runtime"]
-        result["quality"]["validation_profile"] = run.get("validation_profile", "existing")
-        if run_agent_runtime(run) == "direct":
-            provenance = {**run["artifacts"]["analysis"]["runtime"],
-                          "A3": run["artifacts"]["documentation"]["runtime"]}
-            result["quality"]["model_execution"] = {"runtime": "direct", "roles": provenance,
-                "provider": "Azure OpenAI", "orchestration": MODE, "engine": "Microsoft Agent Framework",
-                "deterministic_stages": ["ingestion", "discovery", "citation validation", "assembly", "publication"],
-                "targeted_reanalysis": provenance["A3"].get("targeted_reanalysis", {}),
-                "independent_semantic_validation": "not validated",
-                "usage_scope": "Provider-reported tokens from returned responses; failed transport and SDK retry usage may be unavailable."}
-        rendered = package(result, snapshot)
-        bundle = base + "/documentation.zip"
-        store.put(bundle, rendered)
-        quality = result["quality"]
-        record("documentation.coverage", quality["coverage_percent"], unit="%")
-        record("documentation.traceability", quality["verified_citations_percent"], unit="%")
-        record("documentation.retention", quality["quality_score"], unit="%")
+        if run.get("dox_approval"):
+            staged = run["artifacts"].get("assembly")
+            approval = run["dox_approval"]
+            if not staged or not approval.get("key"):
+                raise Conflict("The reviewed Doxygen source or its prepared documentation artifact is missing.")
+            result = read_json(store, staged["key"])
+            approved_dox = store.read(approval["key"])
+            if digest(approved_dox) != approval.get("sha256"):
+                raise Conflict("The approved Doxygen source hash no longer matches the stored review.")
+            rendered = package(result, snapshot, approved_dox=approved_dox)
+            bundle = base + "/documentation.zip"
+            store.put(bundle, rendered)
+            quality = result["quality"]
+            runtime = {"dox_review": {"approved_sha256": approval["sha256"],
+                                      "approved_by": approval["actor"], "doxygen_executed": True}}
+            record("documentation.coverage", quality["coverage_percent"], unit="%")
+            record("documentation.traceability", quality["verified_citations_percent"], unit="%")
+            record("documentation.retention", quality["quality_score"], unit="%")
+        else:
+            analysis = get_input(store, run, "analysis")
+            provenance = {"run_id": run["id"], "revision": run["revision"], "source_name": run["source"]["name"],
+                          "snapshot_files": run["source"]["files"], "runtime": run_agent_runtime(run),
+                          "source_uploaded": run["source"]["uploaded"], "sme_status": "pending"}
+            author = get_input(store, run, "documentation")
+            evidence = get_input(store, run, "evidence")
+            selected = run.get("documentation_rework", {})
+            previous = None
+            if sources is not None and selected.get("section") in {"material-gaps", "calculation-gaps", "operation-ownership", "workflow-narratives"} and selected.get("preservation_key"):
+                from .semantic_recovery import carry_previous
+                previous = read_json(store, selected["preservation_key"])
+                restored, recovery = carry_previous(author["claims"], previous, sources)
+                if restored:
+                    author = {**author, "claims": [*author["claims"], *restored]}
+                    evidence = local_review(discovery, author, sources)
+                provenance["historical_citation_recovery"] = recovery
+            result = assemble(project, discovery, author, evidence, sources, snapshot, provenance=provenance, analysis=analysis,
+                              previous=previous)
+            result["quality"]["evidence_validation"] = run["artifacts"]["evidence"]["runtime"]
+            result["quality"]["validation_profile"] = run.get("validation_profile", "existing")
+            if run_agent_runtime(run) == "direct":
+                provenance = {**run["artifacts"]["analysis"]["runtime"],
+                              "A3": run["artifacts"]["documentation"]["runtime"]}
+                result["quality"]["model_execution"] = {"runtime": "direct", "roles": provenance,
+                    "provider": "Azure OpenAI", "orchestration": MODE, "engine": "Microsoft Agent Framework",
+                    "deterministic_stages": ["ingestion", "discovery", "citation validation", "assembly", "publication"],
+                    "targeted_reanalysis": provenance["A3"].get("targeted_reanalysis", {}),
+                    "independent_semantic_validation": "not validated",
+                    "usage_scope": "Provider-reported tokens from returned responses; failed transport and SDK retry usage may be unavailable."}
+            prepared = package(result, snapshot, prepare_only=True)
+            dox_key = base + "/documentation.dox"
+            store.put(dox_key, prepared["dox_bytes"])
+            runtime = {"dox_review": {"key": dox_key, "sha256": prepared["dox_sha256"],
+                                      "path": prepared["dox_path"], "relative_path": prepared["dox_relative_path"],
+                                      "bytes": len(prepared["dox_bytes"]), "doxygen_executed": False}}
+            quality = result["quality"]
     elif phase == "publication":
         draft = run["artifacts"]["assembly"]
         approval = run["approvals"].get("assembly")
@@ -352,7 +405,54 @@ def execute(store, task, agent=None):
     if phase == "publication":
         output["release"] = result
     store.put(output_key, encode(output))
+    metrics_rows = runtime if isinstance(runtime, dict) else {}
+    if "agent" in metrics_rows:
+        metrics_rows = {metrics_rows["agent"]: metrics_rows}
+    metrics_summary = {name: {key: item[key] for key in
+                              ("model", "requests", "cache_hits", "input_tokens", "output_tokens",
+                               "tool_invocations", "tool_call_details", "source_tool_reads", "execution_events")
+                              if key in item}
+                       for name, item in metrics_rows.items() if isinstance(item, dict)}
+    write_phase_activity(store, task, "completed", agent=agent,
+                         output_artifact_ref=data_key, output_envelope_ref=output_key,
+                         bundle_ref=bundle, metrics_summary=metrics_summary)
     return read_json(store, output_key)
+
+
+def execution_trace(store, project, run_id=None):
+    run = by_run(project, run_id) if run_id else current(project)
+    if not run:
+        raise Conflict("This project has no workflow run.")
+    phases = []
+    for history in run["history"]:
+        if history.get("action") != "phase_started":
+            continue
+        phase = history["phase"]
+        task = {"project_id": project["id"], "run_id": run["id"], "phase": phase,
+                "revision": history["revision"], "attempt": history["attempt"], "stage": history.get("stage")}
+        roles = ("A1", "A2", None) if phase == "analysis" else (None,)
+        activities = []
+        for role in roles:
+            records = []
+            for name in ("started", "completed", "failed"):
+                key = phase_activity_key(task, name, role)
+                if store.exists(key):
+                    records.append(read_json(store, key))
+            for record in records:
+                if record.get("event") != "completed" or not record.get("output_artifact_ref"):
+                    continue
+                artifact_key = record["output_artifact_ref"]
+                artifact = read_json(store, artifact_key)
+                if isinstance(artifact, dict) and isinstance(artifact.get("metrics"), dict):
+                    record["agent_execution_events"] = artifact["metrics"].get("execution_events", [])
+                    record["tool_invocations"] = artifact["metrics"].get("tool_call_details", [])
+            if records:
+                activities.extend(records)
+        phases.append({"phase": phase, "revision": history["revision"],
+                       "attempt": history["attempt"], "activities": activities})
+    return {"schema": "execution-trace/v1", "project_id": project["id"], "run_id": run["id"],
+            "source_sha256": run["source"]["sha256"], "phases": phases,
+            "privacy": "Structured execution metadata and evidence references only; no prompts, source text, or private reasoning."}
 
 
 def commit(store, task, output=None, error=None):
@@ -385,7 +485,9 @@ def commit(store, task, output=None, error=None):
             run["finished"] = timestamp()
         elif phase == "assembly":
             run["quality"] = output["quality"]
-            run["status"] = "awaiting_review"
+            run["status"] = "awaiting_dox_review" if output.get("runtime", {}).get("dox_review", {}).get("doxygen_executed") is False else "awaiting_review"
+            if run["status"] == "awaiting_review":
+                run.pop("assembly_stage", None)
         elif phase in run["gates"]:
             run["status"] = "awaiting_review"
         else:
@@ -403,7 +505,8 @@ def commit(store, task, output=None, error=None):
 
 
 def command(store, project_id, run_id, action, phase, feedback, actor, expected_revision, expected_phase, command_id,
-            routing="manual", review=None, feedback_ids=None, section=None, preservation_key=None):
+            routing="manual", review=None, feedback_ids=None, section=None, preservation_key=None,
+            dox_key=None, dox_sha256=None):
     route = {}
     if feedback_ids:
         if action not in {"rerun", "request_changes"}:
@@ -478,14 +581,26 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
             run["status"] = "cancelled"
             run["finished"] = timestamp()
         elif action == "approve":
-            if status != "awaiting_review":
+            if status == "awaiting_dox_review":
+                prefix = f"{project_id}/{run_id}/v{run['revision']}/dox-approved/"
+                if active != "assembly" or not dox_key or not dox_key.startswith(prefix):
+                    raise Conflict("Approve the current consolidated Doxygen source with its staged review artifact.")
+                approved = store.read(dox_key)
+                if not dox_sha256 or digest(approved) != dox_sha256:
+                    raise Conflict("The staged Doxygen source does not match its approval hash.")
+                run["dox_approval"] = {"key": dox_key, "sha256": dox_sha256, "actor": actor, "time": timestamp()}
+                run["assembly_stage"] = "dox-approved"
+                run["status"] = "queued"
+                run["attempt"] = 0
+            elif status != "awaiting_review":
                 raise Conflict("No phase is awaiting review.")
-            draft = run["artifacts"][active]
-            if active == "assembly":
-                approval_ready(run, draft)
-            run["approvals"][active] = {"key": draft["key"], "actor": actor, "time": timestamp()}
-            run["phase"] += 1
-            run["status"] = "awaiting_publication" if active == "assembly" else "queued"
+            else:
+                draft = run["artifacts"][active]
+                if active == "assembly":
+                    approval_ready(run, draft)
+                run["approvals"][active] = {"key": draft["key"], "actor": actor, "time": timestamp()}
+                run["phase"] += 1
+                run["status"] = "awaiting_publication" if active == "assembly" else "queued"
         elif action == "record_rejection":
             if status != "awaiting_review" or not feedback.strip():
                 raise Conflict("Only a draft awaiting review can be rejected with feedback.")
@@ -544,6 +659,8 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
                 run["artifacts"].pop(name, None)
                 run["approvals"].pop(name, None)
                 run["feedback"].pop(name, None)
+            if "assembly" in affected:
+                run.pop("dox_approval", None)
             if feedback:
                 run["feedback"][target] = feedback
             run.update({"phase": start, "revision": run["revision"] + 1, "attempt": 0, "finished": None,
@@ -587,6 +704,7 @@ def local_tick(store, project_id=None):
             output = execute(store, task)
             commit(store, task, output=output)
         except Exception as exc:
+            write_phase_activity(store, task, "failed", error=error_code(exc))
             status = commit(store, task, error=error_code(exc))
             if status == "queued":
                 time.sleep(min(2 ** task["attempt"] / 4, 2))

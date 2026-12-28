@@ -1770,7 +1770,7 @@ class BusinessSite:
                                            for a, b, kind in sorted(connections)]}).encode()
 
 
-def render_doxygen(site, root, doxygen, dot, assets):
+def render_doxygen(site, root, doxygen, dot, assets, *, prepare_only=False, approved_dox=None):
     pages = site.build()
     staging = root / "doxygen-input"
     staging.mkdir()
@@ -1783,6 +1783,7 @@ def render_doxygen(site, root, doxygen, dot, assets):
     def doxygen_title(value):
         return esc(" ".join(value.split())).replace("*/", "*&#47;").replace("@", "&#64;").replace("\\", "&#92;")
 
+    dox_parts = []
     for page in pages.values():
         title = doxygen_title(page.title)
         # Escape an initial section number so Doxygen renders it as heading text.
@@ -1796,7 +1797,27 @@ def render_doxygen(site, root, doxygen, dot, assets):
         relation = "ref" if page.key == "index" else "subpage"
         lines.extend(f"- @{relation} {child.key}" for child in page.children)
         lines.append("*/")
-        (staging / f"{page.key}.dox").write_text("\n".join(lines), encoding="utf-8")
+        dox_parts.append("\n".join(lines))
+    dox_path = staging / "documentation.dox"
+    generated_dox = "\n\n".join(dox_parts).encode("utf-8")
+    dox_bytes = generated_dox if approved_dox is None else approved_dox
+    if not isinstance(dox_bytes, bytes) or not dox_bytes or len(dox_bytes) > 8_000_000:
+        raise ValueError("The reviewed Doxygen source must be a non-empty file no larger than 8 MB.")
+    try:
+        dox_text = dox_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("The reviewed Doxygen source must be valid UTF-8.") from exc
+    if "@mainpage" not in dox_text or "\x00" in dox_text:
+        raise ValueError("The reviewed Doxygen source must contain the generated @mainpage and no NUL bytes.")
+    dox_path.write_bytes(dox_bytes)
+    assets["doxygen-page-map.json"] = encode({
+        "schema": "doxygen-page-map/v1",
+        "pages": [{"page_key": page.key, "title": page.title,
+                   "dox": "doxygen-input/documentation.dox",
+                   "html": page.url,
+                   "sections": [{"anchor": key, "title": title} for key, title, _, _ in page.sections]}
+                  for page in pages.values()],
+    })
     style = b".ibmi-code{overflow:auto;white-space:pre;font-family:monospace} .ibmi-code .lineno{display:inline-block;min-width:4em;text-align:right} article{margin-bottom:1.5em} .source-citations{font-size:.9em} .ibmi-diagram{width:100%;min-height:18rem;border:0}"
     (root / "ibmi.css").write_bytes(style)
     layout = ElementTree.Element("doxygenlayout", version="1.0")
@@ -1839,6 +1860,9 @@ WARN_IF_UNDOCUMENTED = NO
 '''
     (root / "Doxyfile").write_text(config, encoding="utf-8")
     assets["Doxyfile"] = config.encode()
+    if prepare_only:
+        return {"dox_path": str(dox_path.resolve()), "dox_sha256": digest(dox_bytes),
+                "dox_bytes": dox_bytes, "dox_relative_path": "doxygen-input/documentation.dox"}
     run_renderer([doxygen, "Doxyfile"], root)
     html = root / "site"
     assets.update({file.relative_to(html).as_posix(): file.read_bytes() for file in html.rglob("*") if file.is_file()})

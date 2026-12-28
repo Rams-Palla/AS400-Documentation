@@ -7,7 +7,8 @@ from app.source_cache import (cache_index_key, clear_memory_cache, ensure_source
                               load_discovery, load_source_evidence)
 from app.source_evidence import SourceEvidence
 from app.store import digest
-from app.workflow import phase_checkpoint_key, run_cached_agent
+from app.workflow import (execution_trace, phase_checkpoint_key, run_cached_agent,
+                          write_phase_activity)
 
 
 class MemoryStore:
@@ -123,3 +124,30 @@ def test_persistent_cache_keys_fit_legacy_windows_path_limit():
 
     assert len(str(blob_root / index_key)) < 260
     assert len(str(blob_root / member_key)) < 260
+
+
+def test_execution_trace_exposes_artifact_handoff_and_tool_events_without_prompt_text():
+    store = MemoryStore()
+    project_id, run_id = "project", "run"
+    task = {"project_id": project_id, "run_id": run_id, "phase": "analysis", "revision": 2, "attempt": 1}
+    output_ref = "project/run/v2/analysis/1/A1-data.json"
+    store.put(output_ref, __import__("app.store", fromlist=["encode"]).encode({
+        "metrics": {"execution_events": [{"batch": "1", "status": "completed",
+            "input": {"evidence_refs": [{"id": "e1", "path": "AREA/COMPUTE.RPGLE", "start": 1, "end": 3}]} }],
+            "tool_call_details": [{"tool": "read_source", "path": "AREA/COMPUTE.RPGLE", "line": 2}]}}))
+    write_phase_activity(store, task, "started", agent="A1", input_refs={"discovery": "discovery.json"})
+    write_phase_activity(store, task, "completed", agent="A1", output_artifact_ref=output_ref,
+                         output_envelope_ref="analysis-envelope.json")
+    project = {"id": project_id, "runs": [{"id": run_id,
+        "source": {"sha256": "a" * 64},
+        "history": [{"action": "phase_started", "phase": "analysis", "revision": 2, "attempt": 1}]}]}
+
+    trace = execution_trace(store, project)
+
+    assert trace["phases"][0]["phase"] == "analysis"
+    activities = trace["phases"][0]["activities"]
+    completed = next(item for item in activities if item["event"] == "completed" and item["agent"] == "A1")
+    assert completed["output_artifact_ref"] == output_ref
+    assert completed["agent_execution_events"][0]["input"]["evidence_refs"][0]["path"] == "AREA/COMPUTE.RPGLE"
+    assert completed["tool_invocations"][0]["tool"] == "read_source"
+    assert "private reasoning" in trace["privacy"]

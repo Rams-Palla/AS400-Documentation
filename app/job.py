@@ -8,7 +8,7 @@ import httpx
 from .config import instrument, required
 from .integrations import bearer
 from .store import encode, get_store
-from .workflow import error_code, execute, phase_key, read_json
+from .workflow import error_code, execute, phase_key, read_json, write_phase_activity
 
 ARM = "https://management.azure.com"
 VERSION = "2025-01-01"
@@ -82,7 +82,9 @@ def main():
         result = {"output": execute(store, task)}
     except Exception as exc:
         logging.error("Processing job failed (%s)", type(exc).__name__)
-        result = {"error": error_code(exc)}
+        error = error_code(exc)
+        write_phase_activity(store, task, "failed", error=error)
+        result = {"error": error}
     store.put(receipt(task), encode(result))
 
 

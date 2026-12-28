@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from .agents import SECTIONS
@@ -27,17 +26,40 @@ from .manual import (consolidate_risks, evidence_status, inventory_status, quali
 from .store import digest, encode
 
 
+def cleanup_package_work(active_run_ids=()):
+    """Remove retained renderer work for runs that are no longer active."""
+    root = ROOT / ".runtime" / "package-work"
+    if not root.exists():
+        return
+    active = set(active_run_ids)
+    for path in root.iterdir():
+        if path.is_symlink():
+            path.unlink()
+            continue
+        match = re.fullmatch(r"run-([A-Za-z0-9_-]+)-revision-\d+", path.name)
+        if match and match.group(1) in active:
+            continue
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
 @contextmanager
-def _package_workdir():
-    """Use a workspace temp directory whose inherited Windows ACL permits renderer writes."""
+def _package_workdir(run_id=None, revision=None):
+    """Keep renderer inputs and outputs under a run-scoped workspace directory."""
     root = ROOT / ".runtime" / "package-work"
     root.mkdir(parents=True, exist_ok=True)
-    path = root / f"render-{uuid4().hex}"
+    token = re.sub(r"[^A-Za-z0-9_-]", "_", str(run_id or "unassigned"))[:80]
+    version = int(revision or 0)
+    path = root / f"run-{token}-revision-{version}"
+    if path.exists():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
     path.mkdir()
-    try:
-        yield path
-    finally:
-        shutil.rmtree(path)
+    yield path
 
 
 def assemble(project, discovery, author, review, sources=None, snapshot=None, *, provenance=None, analysis=None, previous=None):
@@ -633,7 +655,7 @@ def run_renderer(command, cwd):
         raise RuntimeError(f"Documentation renderer {Path(command[0]).name} failed (exit {result.returncode}).")
 
 
-def package(doc, snapshot=None):
+def package(doc, snapshot=None, *, prepare_only=False, approved_dox=None):
     from .module_site import BusinessSite, file_key, render_doxygen
 
     assets = {}
@@ -668,7 +690,8 @@ def package(doc, snapshot=None):
                                      "operations": len(runbook)}
     doc["relationship_views"] = {}
     model = doc.get("developer_maintenance") or developer_index(doc, snapshot)
-    with _package_workdir() as temp:
+    provenance = doc.get("provenance", {})
+    with _package_workdir(provenance.get("run_id"), provenance.get("revision")) as temp:
         dot = shutil.which(os.getenv("GRAPHVIZ_DOT", "dot"))
         doxygen = shutil.which(os.getenv("DOXYGEN_PATH", "doxygen"))
         if not doxygen:
@@ -738,8 +761,29 @@ def package(doc, snapshot=None):
                 trace["claim_id"] for trace in doc["traceability"]}:
             raise ValueError("Documentation claims and traceability records do not reconcile.")
         site = BusinessSite(doc, members, sources, graph_names, bool(dot), snapshot=snapshot)
-        render_doxygen(site, temp, doxygen, dot, assets)
+        dox_review = render_doxygen(site, temp, doxygen, dot, assets,
+                                    prepare_only=prepare_only, approved_dox=approved_dox)
+        if prepare_only:
+            return dox_review
         doc["site"] = "site-model.json"
+        page_map = json.loads(assets["doxygen-page-map.json"])
+        flow = {"schema": "artifact-flow/v1", "run_id": doc.get("provenance", {}).get("run_id"),
+                "revision": doc.get("provenance", {}).get("revision"),
+                "source_sha256": doc["source_sha256"],
+                "stages": [
+                    {"stage": "A1_program_analysis", "artifact": "analysis/A1-data.json"},
+                    {"stage": "A2_data_integration_analysis", "artifact": "analysis/A2-data.json"},
+                    {"stage": "A3_documentation", "artifact": "documentation.json"},
+                    {"stage": "Doxygen_input", "artifact": "doxygen-input/documentation.dox", "page_map": "doxygen-page-map.json"},
+                    {"stage": "Graphviz_diagrams", "artifacts": sorted(name for name in assets if name.endswith((".dot", ".svg")))},
+                    {"stage": "Doxygen_HTML", "artifacts": sorted(name for name in assets if name.endswith(".html"))},
+                    {"stage": "review_bundle", "artifact": "bundle-manifest.json"},
+                ],
+                "section_mapping": [{"section": section["title"], "page": page["html"],
+                                     "anchors": [item["anchor"] for item in page["sections"]]}
+                                    for page in page_map["pages"] for section in page["sections"]],
+                "limitations": ["A1/A2 references are logical phase artifact names; storage-specific keys are in the execution trace."]}
+        assets["artifact-flow.json"] = encode(flow)
         doc["quality"]["renderers"] = {"html": "Business-module Doxygen reference", "doxygen": True,
                                         "graphviz": bool(dot), "diagrams": sorted(graph_names | {
                                             name[:-4] for name in assets if name.endswith(".svg") and

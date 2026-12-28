@@ -59,7 +59,7 @@ def scoped_author_contract(sections, references, calculation_review=False):
     return create_model("ScopedAuthorOutput", __base__=SourceAuthorOutput, claims=(list[claim], ...))
 
 
-def make_agent(role, context, client, feedback_routing, sources, source_reads):
+def make_agent(role, context, client, feedback_routing, sources, source_reads, tool_calls):
     from agent_framework import Agent, tool
 
     if feedback_routing:
@@ -109,11 +109,15 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads):
         )), schema
     if role == "A3" and sources is not None:
         prompt += "\n\n" + (ROOT / "blueprints/golden/business-site-authoring.md").read_text(encoding="utf-8")
+    if role == "A3":
+        from .section_prompts import section_instructions
+        prompt += "\n\n" + section_instructions(context.sections)
     allowed = {entry["id"]: entry for entry in context.evidence}
-
     def lookup_evidence(evidence_id: str) -> str:
         """Read an evidence record already present in the current request."""
-        return json.dumps(allowed.get(evidence_id, {"missing": True}), ensure_ascii=False)
+        found = allowed.get(evidence_id)
+        tool_calls.append({"tool": "lookup_evidence", "evidence_id": evidence_id, "found": found is not None})
+        return json.dumps(found or {"missing": True}, ensure_ascii=False)
 
     tools = [tool(lookup_evidence)] if "lookup_evidence" in profile["tools"] and "lookup_evidence" in tool_registry else []
     if (sources is not None and role in {"A1", "A2"}
@@ -124,11 +128,17 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads):
             """Read a bounded span from an exported member by exact relative path or unique member name."""
             nonlocal reads
             if reads >= 4:
+                tool_calls.append({"tool": "read_source", "member": member[:300], "line": line,
+                                   "status": "limit_reached"})
                 return '{"status":"limit_reached"}'
             reads += 1
             found = sources.read(member, line)
             if "id" in found:
                 source_reads.append(found["id"])
+            tool_calls.append({"tool": "read_source", "member": member[:300], "line": line,
+                               "status": found.get("status", "available"), "path": found.get("path"),
+                               "start": found.get("start"), "end": found.get("end"),
+                               "evidence_id": found.get("id")})
             return json.dumps(found, ensure_ascii=False)
 
         tools.append(tool(read_source))
@@ -146,7 +156,8 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
     if role == "A3" and sources is not None and not feedback_routing and context.scope != SCOPE:
         context, aliases = alias_request_evidence(context)
     source_reads = []
-    agent, schema = make_agent(role, context, client, feedback_routing, sources, source_reads)
+    tool_calls = []
+    agent, schema = make_agent(role, context, client, feedback_routing, sources, source_reads, tool_calls)
     input_tokens = output_tokens = 0
     for attempt in range(2):
         prompt = context.model_dump_json()
@@ -193,4 +204,5 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
         data = restore_evidence_ids(data, aliases)
     return InvocationResult(role=role, model=model, data=data,
                             input_tokens=input_tokens, output_tokens=output_tokens, source_reads=source_reads,
+                            tool_calls=tool_calls,
                             structured_attempts=attempt + 1)
