@@ -25,8 +25,6 @@ The pipeline now keeps project-scoped, compressed decoded source-member caches a
 
 ## Local POC
 
-New to the project? Follow the [Windows PowerShell setup and run guide](RUN_PROJECT.md) for a first run, review, resume and export.
-
 Use Python 3.12. Install Doxygen to render the website and Graphviz to render the diagrams. Set `DOXYGEN_PATH` and `GRAPHVIZ_DOT` if they are outside PATH.
 
 Stop the current viewer before using port 8030 for a separate run, or choose a free port and use it in the URL.

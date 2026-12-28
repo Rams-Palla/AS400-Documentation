@@ -10,8 +10,6 @@ from itertools import chain
 from math import ceil
 from typing import Literal
 
-from .progress import report
-
 from pydantic import BaseModel, ConfigDict, Field
 
 from .catalog import feature_key
@@ -356,7 +354,6 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
         agent = None
         while (item := pending.popleft() if pending else next(work, None)) is not None:
             batch_number, context = item
-            batch = {"agent": agent_id, "batch": str(batch_number)}
             canonical = agent_id == "A3" and context.scope == SCOPE
             narratives = agent_id == "A3" and context.scope == NARRATIVE_SCOPE
             schema = CanonicalSynthesis if canonical else NarrativeOutput if narratives else default_schema
@@ -386,24 +383,17 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                 if store.exists(key):
                     outputs.append(schema.model_validate_json(store.read(key)).model_dump())
                     totals["cache_hits"] += 1
-                    report("batch_cache_hit", **batch)
                     continue
             if agent is None:
                 agent = await resources.enter_async_context(DirectAgent(agent_id, settings))
             estimate = ceil(len(payload_bytes) / 3)
-            delay = max(0, remaining - time.monotonic())
-            if delay >= 1:
-                report("rate_limit_wait", **batch, delay_s=round(delay, 2))
-            await asyncio.sleep(delay)
+            await asyncio.sleep(max(0, remaining - time.monotonic()))
             request_started = time.monotonic()
             remaining = request_started + 60 * estimate / rate
             record("agent.model_runs", 1, {"agent": agent_id}, kind="counter")
             try:
-                report("request_started", **batch)
                 result = await agent.invoke(payload, sources=sources)
             except DirectModelError as exc:
-                report("request_failed", **batch, error_type=type(exc).__name__,
-                       cause_type=type(exc.__cause__).__name__ if exc.__cause__ else None)
                 totals["failed_invocations"] = totals.get("failed_invocations", 0) + 1
                 if (isinstance(exc, (StructuredOutputError, ModelInvocationTimeout)) and sources is not None
                         and agent_id in {"A1", "A2"} and len(context.evidence) > 1):
@@ -418,7 +408,6 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                         child = context.model_copy(update={"evidence": [*spans, *additional], "static_hints": hints})
                         pending.appendleft((f"{batch_number}{suffix}", child))
                     totals["split_batches"] = totals.get("split_batches", 0) + 1
-                    report("batch_split", **batch)
                     record("agent.split_batches", 1, {"agent": agent_id}, kind="counter")
                     continue
                 if isinstance(exc, (StructuredOutputError, ModelInvocationTimeout)) and agent_id == "A3" and len(context.claims) > 1:
@@ -429,7 +418,6 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                             ref for ref in context.evidence if ref["id"] in ids]})
                         pending.appendleft((f"{batch_number}{suffix}", child))
                     totals["split_batches"] = totals.get("split_batches", 0) + 1
-                    report("batch_split", **batch)
                     record("agent.split_batches", 1, {"agent": agent_id}, kind="counter")
                     continue
                 if allow_partial and isinstance(exc, (StructuredOutputError, ModelInvocationTimeout)):
@@ -440,8 +428,6 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                     continue
                 raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
             remaining = request_started + 60 * (result.input_tokens + result.output_tokens) / rate
-            report("request_completed", **batch, input_tokens=result.input_tokens,
-                   output_tokens=result.output_tokens, duration_s=round(time.monotonic() - request_started, 2))
             totals["requests"] += 1
             totals["completed_invocation_attempts"] = totals.get("completed_invocation_attempts", 0) + result.structured_attempts
             totals["model"] = result.model
