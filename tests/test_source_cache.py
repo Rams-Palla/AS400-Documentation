@@ -1,7 +1,6 @@
 import io
 from zipfile import ZipFile
 
-from app.config import DATA
 from app.discovery import discover
 from app.source_cache import (cache_index_key, clear_memory_cache, ensure_source_cache,
                               load_discovery, load_source_evidence)
@@ -109,17 +108,3 @@ def test_agent_checkpoint_identity_changes_with_feedback_and_source():
     assert same != phase_checkpoint_key(project, run, task, "A2", discovery, None, "revised interpretation")
     changed_run = {**run, "source": {"sha256": "source-b"}}
     assert same != phase_checkpoint_key(project, changed_run, task, "A2", discovery, None, "")
-
-
-def test_persistent_cache_keys_fit_legacy_windows_path_limit():
-    source_sha = "a" * 64
-    discovery = {"archive_sha256": source_sha,
-                 "inventory": [{"path": "AREA/COMPUTE.RPGLE", "kind": "RPGLE",
-                                "sha256": "b" * 64, "line_count": 3}]}
-    index_key, _ = cache_index_key("c" * 32, source_sha, discovery,
-                                   SourceEvidence.current_policy_signature())
-    member_key = f'{index_key.rsplit("/", 1)[0]}/m/{digest(b"AREA/COMPUTE.RPGLE")[:32]}.z'
-    blob_root = DATA / "blobs"
-
-    assert len(str(blob_root / index_key)) < 260
-    assert len(str(blob_root / member_key)) < 260

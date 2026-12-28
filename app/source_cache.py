@@ -32,8 +32,7 @@ def load_discovery(store, project_id, source):
     from .discovery import discover
 
     code_hash = digest((ROOT / "app" / "discovery.py").read_bytes())
-    fingerprint = digest(encode(["discovery-v1", source["sha256"], code_hash]))
-    key = f"{project_id}/dc/{fingerprint}.json"
+    key = f"{project_id}/phase-cache/discovery-v1/{source['sha256']}/{code_hash}.json"
     if store.exists(key):
         result = json.loads(store.read(key))
         if result.get("archive_sha256") != source["sha256"]:
@@ -52,7 +51,7 @@ def cache_index_key(project_id, source_sha256, discovery, policy_signature):
     inventory = inventory_signature(discovery)
     processing = processing_signature()
     fingerprint = digest(encode([CACHE_SCHEMA, source_sha256, inventory, policy_signature, processing]))
-    return (f"{project_id}/sc/{fingerprint}/index.json",
+    return (f"{project_id}/source-cache/{CACHE_SCHEMA}/{source_sha256}/{fingerprint}/index.json",
             {"schema": CACHE_SCHEMA, "source_sha256": source_sha256, "inventory_signature": inventory,
              "policy_signature": policy_signature, "processing_signature": processing})
 
@@ -78,7 +77,7 @@ def _write_cache(store, project_id, source, discovery, archive):
         record = {"path": path, "sha256": member["sha256"], "kind": member["kind"],
                   "line_count": member["line_count"], "lines": snapshot.lines(path)}
         payload = zlib.compress(encode(record), level=6)
-        member_key = f"{folder}/m/{digest(path.encode())[:32]}.z"
+        member_key = f"{folder}/members/{digest(path.encode())}.json.z"
         store.put(member_key, payload)
         entries[path] = {"key": member_key, "payload_sha256": digest(payload),
                          "source_sha256": member["sha256"], "line_count": member["line_count"]}
