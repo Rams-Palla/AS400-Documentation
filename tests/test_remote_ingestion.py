@@ -4,7 +4,9 @@ from app import cli
 from app.config import remote_source_settings
 
 
-def test_remote_source_settings_reads_sftp_configuration(monkeypatch):
+def test_remote_source_settings_reads_legacy_sftp_configuration(monkeypatch):
+    for name in ("HOST", "USER", "PORT", "REMOTE_PATH", "IDENTITY_FILE", "KNOWN_HOSTS"):
+        monkeypatch.delenv(f"SOURCE_SSH_{name}", raising=False)
     monkeypatch.setenv("SOURCE_SFTP_HOST", "20.81.197.15")
     monkeypatch.setenv("SOURCE_SFTP_USER", "azureuser")
     monkeypatch.setenv("SOURCE_SFTP_PORT", "443")
@@ -20,6 +22,22 @@ def test_remote_source_settings_reads_sftp_configuration(monkeypatch):
         "identity": Path("C:/AS400/brandnew-AS400_key.pem"),
         "known_hosts": Path("C:/keys/known_hosts"),
     }
+
+
+def test_remote_source_settings_prefers_ssh_names_and_keeps_legacy_aliases(monkeypatch):
+    monkeypatch.setenv("SOURCE_SSH_HOST", "ssh.example")
+    monkeypatch.setenv("SOURCE_SSH_USER", "operator")
+    monkeypatch.setenv("SOURCE_SSH_PORT", "2222")
+    monkeypatch.setenv("SOURCE_SSH_REMOTE_PATH", "/srv/export")
+    monkeypatch.setenv("SOURCE_SSH_IDENTITY_FILE", "ssh-key")
+    monkeypatch.setenv("SOURCE_SSH_KNOWN_HOSTS", "ssh-known-hosts")
+
+    settings = remote_source_settings()
+
+    assert settings["host"] == "ssh.example"
+    assert settings["user"] == "operator"
+    assert settings["port"] == 2222
+    assert settings["remote"] == "/srv/export"
 
 
 def test_run_remote_parser_accepts_review_parameters():

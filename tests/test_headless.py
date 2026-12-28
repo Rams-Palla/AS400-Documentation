@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -165,24 +166,76 @@ def test_cli_review_handoff_and_version_gated_publication(tmp_path, monkeypatch,
         assert len(json.loads(archive.read("documentation.json"))["sections"]) == 15
 
 
-def test_sftp_handoff_uses_pinned_host_and_get_only(tmp_path, monkeypatch):
-    key = tmp_path / "test-key"
-    hosts = tmp_path / "known_hosts"
+def test_ssh_tar_handoff_uses_pinned_host_and_extracts_only_source_files(monkeypatch):
+    import io
+    import tarfile
+
+    root = Path(__file__).parent / ".ssh-tar-test-work"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir()
+    key = root / "test-key"
+    hosts = root / "known_hosts"
     key.write_text("fixture")
     hosts.write_text("fixture")
-    monkeypatch.setattr(stage.shutil, "which", lambda _: "sftp")
+    monkeypatch.setattr(stage.shutil, "which", lambda _: "ssh")
 
-    def transfer(command, cwd, **kwargs):
+    class Workspace:
+        def __enter__(self):
+            return str(workspace)
+
+        def __exit__(self, *_args):
+            return False
+
+    workspace = root / "ssh-workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(stage, "TemporaryDirectory", lambda **_kwargs: Workspace())
+    original_rename = Path.rename
+
+    def deny_payload_rename(path, target):
+        if path.name == "payload":
+            raise PermissionError("simulated Windows temporary-folder ACL")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", deny_payload_rename)
+
+    def transfer(command, cwd, stdout, **kwargs):
+        assert command[0] == "ssh"
+        assert "-p" in command and command[command.index("-p") + 1] == "22"
         assert "StrictHostKeyChecking=yes" in command
         assert "UserKnownHostsFile=pinned_hosts" in command
-        assert (cwd / "transfer.batch").read_text().strip() == 'get -R "/exports/application" payload'
-        payload = cwd / "payload"
-        payload.mkdir()
-        (payload / "PROGRAM.RPGLE").write_text("**free\nreturn;\n")
+        assert command[-1] == "tar -C /exports/application -cf - ."
+        data = b"**free\nreturn;\n"
+        with tarfile.open(fileobj=stdout, mode="w") as archive:
+            item = tarfile.TarInfo("PROGRAM.RPGLE")
+            item.size = len(data)
+            archive.addfile(item, io.BytesIO(data))
 
     monkeypatch.setattr(stage.subprocess, "run", transfer)
-    target = stage.stage("fixture.example", "reader", 22, "/exports/application", tmp_path / "staged", key, hosts)
-    assert snapshot(target)[2] == "mapped folder"
+    try:
+        target = stage.stage("fixture.example", "reader", 22, "/exports/application", root / "staged", key, hosts)
+        assert snapshot(target)[2] == "mapped folder"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_ssh_tar_extraction_rejects_parent_traversal():
+    import io
+    import tarfile
+
+    root = Path(__file__).parent / ".ssh-tar-test-work"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir()
+    archive_path = root / "unsafe.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        item = tarfile.TarInfo("../escape.txt")
+        item.size = 1
+        archive.addfile(item, io.BytesIO(b"x"))
+
+    try:
+        with pytest.raises(ValueError, match="unsafe path"):
+            stage._extract_source_tar(archive_path, root / "payload")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_source_lookup_is_archive_scoped_and_verifies_member_hashes(tmp_path):

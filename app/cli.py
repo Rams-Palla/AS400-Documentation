@@ -18,6 +18,7 @@ import httpx
 from .config import AGENT_RUNTIME, DATA, MODE, remote_source_settings
 from .agents import TITLES
 from .intake import snapshot
+from .progress import write_event
 from .review import read_packet
 from .store import Conflict, get_store
 from .workflow import (PHASES, add_run, add_source, command, current, local_tick, new_project, read_json,
@@ -60,6 +61,25 @@ def show(project):
         if run.get("hosted_release"):
             report["hosted_release"] = run["hosted_release"]
     print(json.dumps(report, indent=2, ensure_ascii=True))
+
+
+def watch_status(store, project, interval=15):
+    while True:
+        run = current(project)
+        if not run:
+            raise Conflict("This project has no workflow run.")
+        details = {}
+        if MODE == "local" and run_agent_runtime(run) == "direct":
+            folder = store.root / "blobs" / project["id"] / "analysis-cache"
+            details["project_cache_files"] = {
+                role: sum(1 for _ in (folder / role).glob("*.json")) for role in ("A1", "A2", "A3")}
+        write_event(sys.stdout, "status", project_id=project["id"], run_id=run["id"],
+                    phase=PHASES[run["phase"]], revision=run["revision"], attempt=run["attempt"],
+                    status=run["status"], error_type=(run.get("error") or {}).get("type"), **details)
+        if run["status"] not in {"queued", "running"}:
+            return
+        time.sleep(interval)
+        project = store.get(project["id"])
 
 
 def wait_run(store, project_id, timeout):
@@ -111,11 +131,11 @@ def start(store, args, actor):
 
 
 def start_remote(store, args, actor):
-    """Stage an SFTP source directory into a temporary snapshot, then run normally."""
+    """Stream a source directory over SSH into a temporary snapshot, then run normally."""
     settings = remote_source_settings()
     source_name = PurePosixPath(settings["remote"].rstrip("/")).name
     if not source_name:
-        raise Conflict("SOURCE_SFTP_REMOTE_PATH must name a source directory.")
+        raise Conflict("SOURCE_SSH_REMOTE_PATH must name a source directory.")
     from .stage import stage
 
     DATA.mkdir(parents=True, exist_ok=True)
@@ -324,7 +344,7 @@ def parser():
     run.add_argument("--timeout", type=int, default=900)
     run.add_argument("--interactive", action="store_true", help="Review and publish in one session")
     run.add_argument("--port", type=int, help="Serve the draft at review and the final release after publication")
-    remote = commands.add_parser("run-remote", help="Fetch the configured SFTP source folder, snapshot it, and run")
+    remote = commands.add_parser("run-remote", help="Stream the configured source folder over SSH, snapshot it, and run")
     remote.add_argument("--project")
     remote.add_argument("--name", default="IBM i Documentation")
     remote.add_argument("--timeout", type=int, default=900)
@@ -343,6 +363,8 @@ def parser():
         sub = commands.add_parser(name)
         sub.add_argument("project")
         sub.add_argument("--timeout", type=int, default=900)
+        if name == "status":
+            sub.add_argument("--watch", action="store_true", help="Show live progress every 15 seconds until a gate or stop")
         if name == "approve":
             sub.add_argument("--revision", required=True, type=int)
             sub.add_argument("--dox-file", type=Path, help="Review and approve a consolidated Doxygen source file")
@@ -424,6 +446,12 @@ def main(argv=None):
             project = start_remote(store, args, actor) if args.command == "run-remote" else start(store, args, actor)
         else:
             project = store.get(args.project)
+            if args.command == "status" and args.watch:
+                try:
+                    watch_status(store, project)
+                except KeyboardInterrupt:
+                    pass
+                return 0
             if args.command in {"export", "serve"}:
                 data = store.read(bundle(project, args))
                 if args.command == "export":

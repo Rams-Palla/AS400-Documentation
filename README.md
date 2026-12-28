@@ -33,6 +33,8 @@ Inspect a saved run's execution metadata with `trace`. Compare candidate and ref
 
 ## Local POC
 
+New to the project? Follow the [Windows PowerShell setup and run guide](RUN_PROJECT.md) for a first run, review, resume and export.
+
 Use Python 3.12. Install Doxygen to render the website and Graphviz to render the diagrams. Set `DOXYGEN_PATH` and `GRAPHVIZ_DOT` if they are outside PATH.
 
 Stop the current viewer before using port 8030 for a separate run, or choose a free port and use it in the URL.
@@ -48,7 +50,7 @@ $viewerPort = 8030
 
 ### Ingest a source folder from a remote VM
 
-The CLI can fetch a configured remote folder over OpenSSH/SFTP, validate and snapshot it, and then start the normal pipeline. Set these values in the ignored `config/.env` file (see `config/.env.example`): `SOURCE_SFTP_HOST`, `SOURCE_SFTP_PORT`, `SOURCE_SFTP_USER`, `SOURCE_SFTP_REMOTE_PATH`, `SOURCE_SFTP_IDENTITY_FILE`, and `SOURCE_SFTP_KNOWN_HOSTS`. The identity and known-hosts files must be available to the machine running the CLI. The remote host key must be independently verified and present in the known-hosts file; password authentication is not supported.
+The CLI fetches a configured remote folder through an OpenSSH connection: it runs remote `tar` over SSH and streams the archive to the operator machine, then validates and snapshots the extracted files before starting the normal pipeline. Set `SOURCE_SSH_HOST`, `SOURCE_SSH_PORT`, `SOURCE_SSH_USER`, `SOURCE_SSH_REMOTE_PATH`, `SOURCE_SSH_IDENTITY_FILE`, and `SOURCE_SSH_KNOWN_HOSTS` in ignored `config/.env` (see `config/.env.example`). Existing `SOURCE_SFTP_*` names remain accepted for compatibility. The identity and known-hosts files must be available to the machine running the CLI. The remote host key must be independently verified and present in the known-hosts file; password authentication is not supported. The remote Linux VM must have `tar` installed.
 
 For the `brandnew-AS400` VM, the supplied connection uses port `443`, account `azureuser`, and remote folder `/home/azureuser/AS400-Documentation/sourcefiles`. Use the public VM address when running from this workstation, and set the identity path to `C:/AS400/brandnew-AS400_key.pem`. After adding a verified known-hosts file path, run:
 
@@ -56,7 +58,7 @@ For the `brandnew-AS400` VM, the supplied connection uses port `443`, account `a
 .\.venv\Scripts\python.exe -m app.cli run-remote --name 'IBM i Documentation' --interactive --port 8030 --timeout 14400
 ```
 
-The SSH key is used only by the CLI to stage the folder. The pipeline snapshots it into the project artifact store before processing, so the worker does not need a live SSH connection.
+The SSH key is used only by the CLI to stream the folder. The pipeline snapshots it into the project artifact store before processing, so the worker does not need a live SSH connection.
 
 After A3, the CLI prints the consolidated `.dox` path and SHA-256 and pauses with `approve / leave`. Review or edit that file, then enter `approve` (or use `approve $project --revision <revision> --dox-file <path>` in a separate terminal). Doxygen then runs from those exact approved bytes, without rerunning A1, A2 or A3. After the HTML draft is ready, open it at [http://127.0.0.1:8030/](http://127.0.0.1:8030/) and enter `approve` for the existing rendered-draft gate, then `proceed` to publish. The same URL serves the release while the command remains open. Other choices include `reject` with a reason, `revise rules` to rewrite and review only Business rules and processing logic, `rerun discovery` to rerun an earlier phase, and `leave` to save the checkpoint. Continue a saved run with `resume $project --interactive --port $viewerPort --timeout 14400`. An interrupted or timed-out wait retains its project and artifacts.
 

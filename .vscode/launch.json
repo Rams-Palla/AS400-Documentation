@@ -1,0 +1,25 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Remote SSH ingestion",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "app.cli",
+      "args": [
+        "run-remote",
+        "--name", "AS400Documentation",
+        "--interactive",
+        "--port", "8030",
+        "--timeout", "14400"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "env": {
+        "APP_MODE": "local",
+        "AGENT_RUNTIME": "direct",
+        "APP_DATA": ".runtime/ssh-debug"
+      }
+    }
+  ]
+}

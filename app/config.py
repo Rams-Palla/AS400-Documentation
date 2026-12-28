@@ -24,14 +24,17 @@ def required(*names):
 
 
 def remote_source_settings():
-    """Return the pinned OpenSSH settings used to stage a remote source folder."""
-    host, user, port, remote, identity, known_hosts = required(
-        "SOURCE_SFTP_HOST", "SOURCE_SFTP_USER", "SOURCE_SFTP_PORT", "SOURCE_SFTP_REMOTE_PATH",
-        "SOURCE_SFTP_IDENTITY_FILE", "SOURCE_SFTP_KNOWN_HOSTS")
+    """Return pinned SSH settings; accept prior SFTP-prefixed names for compatibility."""
+    names = ("HOST", "USER", "PORT", "REMOTE_PATH", "IDENTITY_FILE", "KNOWN_HOSTS")
+    values = [os.getenv(f"SOURCE_SSH_{name}") or os.getenv(f"SOURCE_SFTP_{name}") for name in names]
+    missing = [f"SOURCE_SSH_{name}" for name, value in zip(names, values) if not value]
+    if missing:
+        raise RuntimeError("Missing configuration: " + ", ".join(missing))
+    host, user, port, remote, identity, known_hosts = values
     try:
         port = int(port)
     except ValueError as exc:
-        raise RuntimeError("SOURCE_SFTP_PORT must be an integer.") from exc
+        raise RuntimeError("SOURCE_SSH_PORT must be an integer.") from exc
     return {"host": host, "user": user, "port": port, "remote": remote,
             "identity": Path(identity).expanduser(), "known_hosts": Path(known_hosts).expanduser()}
 
