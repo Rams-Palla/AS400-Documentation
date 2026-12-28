@@ -628,6 +628,8 @@ def validate_links(assets):
 
 
 def run_renderer(command, cwd):
+    from .progress import report
+    report("renderer_started", renderer="Doxygen" if command[-1] == "Doxyfile" else "Graphviz")
     result = subprocess.run(command, cwd=cwd, capture_output=True, timeout=120)
     if result.returncode:
         raise RuntimeError(f"Documentation renderer {Path(command[0]).name} failed (exit {result.returncode}).")

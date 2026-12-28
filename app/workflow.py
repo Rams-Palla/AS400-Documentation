@@ -1,6 +1,7 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import uuid4
@@ -10,6 +11,7 @@ from .assembly import assemble, package
 from .config import AGENT_RUNTIME, MODE, ROOT
 from .direct import DirectModelError, direct_settings
 from .discovery import unpack
+from .progress import phase_log, report
 from .review import approval_ready, feedback_item, feedback_text
 from .rework import recommend
 from .source_evidence import SourceEvidence
@@ -178,11 +180,14 @@ def run_cached_agent(store, key, run, agent, produce):
                        checkpoint_origin_run_id=checkpoint.get("run_id"),
                        checkpoint_origin_revision=checkpoint.get("revision"))
         result["metrics"] = metrics
+        report("checkpoint_reused", agent=agent, requests_avoided=avoided)
         return result
+    report("agent_started", agent=agent)
     result = produce()
     checkpoint = {"fingerprint": key.rsplit("/", 1)[-1][:-5], "run_id": run["id"],
                   "revision": run["revision"], "result": result}
     store.put(key, encode(checkpoint))
+    report("agent_completed", agent=agent)
     result["metrics"] = {**result.get("metrics", {}), "phase_checkpoint_reused": False,
                           "phase_checkpoint_hits": 0, "checkpoint_model_requests_avoided": 0}
     return result
@@ -579,14 +584,22 @@ def local_tick(store, project_id=None):
         task = start_step(store, project["id"], run["id"])
         if not task:
             continue
-        try:
-            if task["phase"] == "analysis":
-                with ThreadPoolExecutor(max_workers=2) as agents:
-                    for future in [agents.submit(execute, store, task, agent) for agent in ("A1", "A2")]:
-                        future.result()
-            output = execute(store, task)
-            commit(store, task, output=output)
-        except Exception as exc:
-            status = commit(store, task, error=error_code(exc))
-            if status == "queued":
-                time.sleep(min(2 ** task["attempt"] / 4, 2))
+        with phase_log(task):
+            try:
+                if task["phase"] == "analysis":
+                    with ThreadPoolExecutor(max_workers=2) as agents:
+                        futures = [agents.submit(copy_context().run, execute, store, task, agent)
+                                   for agent in ("A1", "A2")]
+                        for future in futures:
+                            future.result()
+                output = execute(store, task)
+                status = commit(store, task, output=output)
+                report("phase_completed", status=status)
+            except Exception as exc:
+                error = error_code(exc)
+                status = commit(store, task, error=error)
+                report("phase_failed", error_type=error["type"], status=status)
+                if status == "queued":
+                    delay = min(2 ** task["attempt"] / 4, 2)
+                    report("retry_scheduled", delay_s=delay)
+                    time.sleep(delay)
