@@ -59,7 +59,7 @@ def test_dependency_graph_keeps_resolved_and_unresolved_edges_visible():
 def test_agent_validation_checks_citations_and_completeness_gate_separately():
     raw = source_zip()
     found = discover(raw)
-    valid = {"claims": [{"evidence": [found["facts"][0]["id"]]}], "gaps": [], "metrics": {}}
+    valid = {"claims": [{"section": "programs", "text": "Entry point", "evidence": [found["facts"][0]["id"]]}], "gaps": [], "metrics": {}}
     report = validate_agent_output("A1", valid, found)
     gate = completeness_gate(found, {"A1": {"metrics": {"validation": report}},
                                     "A2": {"metrics": {"validation": {"status": "PASSED"}}}},
@@ -108,7 +108,7 @@ def test_manifest_persists_agent_span_processing_and_citation_outcomes():
     processed = next(row for row in updated["inventory"] if row.get("path") == "rpg/MAIN.RPGLE")
 
     assert processed["evidence_processing"]["A1"] == "processed"
-    assert processed["semantic_analysis"]["A1"] == "ANALYZED"
+    assert processed["semantic_analysis"]["A1"] == "CITED_UNVERIFIED"
     assert processed["evidence_spans"][0]["processing"]["A1"] == "PROCESSED"
 
 

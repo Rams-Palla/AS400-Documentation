@@ -9,7 +9,10 @@ from pathlib import PurePosixPath
 from zipfile import BadZipFile, ZipFile
 
 from .config import MAX_ARCHIVE, MAX_EXPANDED, ROOT
-from .store import digest
+from .store import digest, data_size
+from pathlib import Path
+from .config import MAX_FILES
+from collections.abc import Mapping
 
 KINDS = {
     "rpg": "RPG", "rpg400": "RPG", "rpgle": "RPGLE", "sqlrpgle": "SQLRPGLE",
@@ -25,6 +28,10 @@ DDS = {"Physical file", "Logical file", "Display file", "Printer file", "DDS"}
 NAME = r"[\w@$#-]+"
 QUAL = NAME + r"(?:[/.]" + NAME + r")?"
 PATTERNS = [
+    ("dynamic call", r"\bCALL\s+PGM\(\s*(&[\w@$#]+)"),
+    ("batch submission", rf"\bSBMJOB\s+CMD\(\s*CALL\s+PGM\(({QUAL})"),
+    ("interface stream", r"""\b(?:FROMSTMF|TOSTMF)\(\s*['"]([^'"]+)"""),
+    ("SQL call", rf"\bCALL\s+({QUAL})\s*\("),
     ("program call", rf"\b(?:CALL(?:P)?\s+(?:PGM\(\s*)?['\"]?|EXTPGM\s*\(\s*['\"]?)({QUAL})"),
     ("logical file base", rf"\b(?:PFILE|JFILE)\(\s*({QUAL})"),
     ("copybook", rf"(?:/\s*(?:COPY|INCLUDE)\s+|\bCOPY\s+)[\"']?({QUAL}(?:,{NAME})?)"),
@@ -52,13 +59,34 @@ CODECS = {"37": "cp037", "037": "cp037", "500": "cp500", "1140": "cp1140",
           "1208": "utf-8", "819": "latin-1", "1252": "cp1252"}
 
 
-def unpack(data):
-    if len(data) > MAX_ARCHIVE:
+class Members(Mapping):
+    """Read one validated member on demand from an immutable snapshot."""
+    def __init__(self, data, paths):
+        self.archive = ZipFile(data if isinstance(data, Path) else io.BytesIO(data))
+        self.paths = paths
+
+    def __iter__(self):
+        return iter(self.paths)
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, name):
+        if name not in self.paths:
+            raise KeyError(name)
+        return self.archive.read(name)
+
+    def close(self):
+        self.archive.close()
+
+
+def unpack(data, *, validate_only=False, lazy=False):
+    if data_size(data) > MAX_ARCHIVE:
         raise ValueError("ZIP exceeds the upload limit.")
     try:
-        with ZipFile(io.BytesIO(data)) as archive:
+        with ZipFile(data if isinstance(data, Path) else io.BytesIO(data)) as archive:
             infos = archive.infolist()
-            if len(infos) > 4000 or sum(i.file_size for i in infos) > MAX_EXPANDED:
+            if sum(not i.is_dir() for i in infos) > MAX_FILES or len(infos) > MAX_FILES * 2 or sum(i.file_size for i in infos) > MAX_EXPANDED:
                 raise ValueError("ZIP exceeds member or expanded-size limits.")
             result = {}
             seen = set()
@@ -75,19 +103,24 @@ def unpack(data):
                 if path.casefold() in seen:
                     raise ValueError("ZIP contains duplicate member paths.")
                 seen.add(path.casefold())
-                result[path] = archive.read(info)
+                if validate_only:
+                    with archive.open(info) as stream:
+                        while stream.read(262144):
+                            pass
+                result[path] = None if validate_only or lazy else archive.read(info)
             if not result:
                 raise ValueError("ZIP has no files.")
-            return result
+            return Members(data, result) if lazy else result
     except (BadZipFile, NotImplementedError, OSError) as exc:
         raise ValueError("Invalid or unsupported ZIP file.") from exc
 
 
 def manifest(files):
     result = {}
-    for path, data in files.items():
+    for path in files:
         if PurePosixPath(path).name.lower() not in {"source_members.csv", "manifest.csv", "source_manifest.csv"}:
             continue
+        data = files[path]
         root = path.rpartition("/")[0]
         if root.endswith("/operations"):
             root = root.rsplit("/", 1)[0]
@@ -197,7 +230,7 @@ def scan(path, data, meta):
     facts = []
     def add(category, number, statement, target="", basis="source statement", end=None):
         facts.append({"category": category, "path": path, "start": number, "end": end or number,
-                      "statement": statement[:440], "target": target.upper(), "basis": basis})
+                      "statement": statement[:440], "target": target if category == "interface stream" else target.upper(), "basis": basis})
     if lines:
         add("inventory", 1, f'{kind} member {entry["member"]} · {len(lines)} lines')
     if kind in {"Interface sample", "Operational notes", "Operational script"}:
@@ -244,6 +277,8 @@ def scan(path, data, meta):
                 if category == "program call" and kind == "Db2 SQL":
                     continue
                 for m in regex.finditer(code):
+                    if category == "program call" and m[1].upper() == "PGM" and code[m.end():].startswith("("):
+                        continue
                     if category == "SQL read" and re.search(r"\bDELETE\s+$", code[:m.start()], re.I):
                         continue
                     if category == "SQL insert" and kind == "Db2 SQL" and re.search(r"\bVALUES\b", code, re.I):
@@ -361,7 +396,7 @@ def included_program_calls(inventory, facts, files, metadata):
 
 
 def discover(data):
-    files = unpack(data)
+    files = unpack(data, lazy=True)
     metadata = manifest(files)
     with ThreadPoolExecutor(max_workers=6) as executor:
         rows = list(executor.map(lambda p: scan(p, files[p], metadata.get(p.casefold(), {})), sorted(files)))
@@ -383,7 +418,9 @@ def discover(data):
         name = re.split(r"[./,]", fact["target"])[-1]
         candidates = by_name[name]
         category = fact["category"]
-        if category in {"program call", "program invocation"}:
+        if category in {"dynamic call", "interface stream"}:
+            candidates = []
+        if category in {"program call", "program invocation", "batch submission", "SQL call"}:
             candidates = [c for c in candidates if c["kind"] in PROGRAMS]
         if category == "copybook":
             candidates = [c for c in candidates if c["kind"] == "Copybook"]

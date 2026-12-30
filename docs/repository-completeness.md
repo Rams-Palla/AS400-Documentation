@@ -20,8 +20,48 @@ The packaged outputs retain the inventory, graph and coverage report for review.
 
 Remote ingestion uses the system OpenSSH client on the application machine and runs `tar` on the remote Linux VM. Host-key verification is strict and uses the configured pinned `known_hosts`; private-key contents are never logged. The SSH source is snapshotted into the project artifact store before pipeline processing, so subsequent phases do not need network access to the VM.
 
-The current snapshot/discovery implementation still reads ZIP payloads and decoded file content into process memory. The archive and expanded-size limits are fixed in `app/config.py`, and the SSH staging timeout is currently fixed in `app/stage.py`. This checkout has not been validated for multi-gigabyte repositories. Raising those limits alone would not provide bounded-memory processing; a streaming snapshot, discovery, evidence, and blob-storage design remains necessary.
+### Configuring limits
 
-The repository includes existing phase checkpoints, content-addressed agent results, exact-input cache keys, manual phase/section reruns, and durable execution traces. `agent-run` now executes A1, A2, or A3 separately, stores the result outside the main workflow artifacts, and records status, reason, validation, and metrics in `trace`. A3 is refused unless the current run has passing A1/A2 structural validations. Retention cleanup is implemented for Doxygen package workspaces; a general configurable retention policy for all temporary source staging and failed-run artifacts is not implemented. Completed source snapshots remain available for reproducibility.
+Set integer values in the environment or ignored config/.env before starting the CLI. Restart workers after changes.
 
-No additional end-to-end VM/Azure run was performed for this change. Synthetic/local regression tests do not certify a second IBM i application or production runtime behavior.
+| Setting | Default | Effect |
+|---|---:|---|
+| SOURCE_MAX_FILES | 4000 | Regular file limit. ZIP entries including directories have a separate ceiling of twice this count. |
+| SOURCE_MAX_EXPANDED_BYTES | 104857600 | Total source bytes before compression |
+| SOURCE_MAX_ARCHIVE_BYTES | 26214400 | Maximum ZIP size including its directory |
+| SOURCE_SSH_TIMEOUT | 240 | Seconds for the SSH process, including streaming |
+| SOURCE_EXTRACT_TIMEOUT | 240 | Seconds allowed while extracting the stream |
+| SOURCE_MIN_FREE_BYTES | 0 | Free space reserve checked before staging and each TAR file |
+| SOURCE_BATCH_BYTES | 8000 | Target for grouped analyst spans, minimum 1024. Supplemental context and individual spans can exceed this target. |
+| SOURCE_RETENTION_SECONDS | 0 | Age before closed staging directories qualify for removal. Zero means immediate cleanup. |
+
+The CLI builds ZIPs on disk with 256 KiB chunks. Local storage atomically installs the validated snapshot. Discovery reads ZIP members on demand. The decoded cache retains up to 16 members per view. The legacy Python snapshot(source) call returns bytes for compatibility. Use snapshot(source, workspace=private_directory) for the file-backed form. The caller owns that directory.
+
+SSH checks remote tar availability and source permissions, then streams directly into private extraction. The transfer timeout terminates the client. INFO diagnostics include the executable, endpoint, user, port, remote directory and destination.
+
+### Storage and recovery
+
+APP_DATA/source-work contains random staging identifiers, OS-locked companion lease files and cleanup.jsonl. A failure before run creation has a staging identifier only. Entry and exit sweep expired leases. Crashed processes release OS locks. Positive retention requires a subsequent staging operation or explicit cleanup after expiry. Canonical source blobs and releases are outside the cleanup root. Preview cleanup from the repository root with the following command.
+
+~~~powershell
+.\.venv\Scripts\python.exe -c "from app.config import DATA; from app.staging_lifecycle import cleanup; print(cleanup(DATA / 'source-work', dry_run=True))"
+~~~
+
+Phase checkpoints include source, discovery, code, blueprints, deployment, policy, feedback, section and upstream data. Corrupt checksums fail closed. Independent A3 selects successful analyst overrides from the same revision and source and records input references. Independent runs preserve the main workflow and approvals. Use a phase rerun to revise a publishable draft. Interrupted independent requests with stale RUNNING records require operator reconciliation.
+
+### Reading results
+
+The release includes repository-manifest.json, dependency-graph.json, pre-a3-completeness.json and documentation.json. Static dependency matches are candidates. Dynamic calls, external streams and unresolved bindings remain separate. Semantic correctness remains unverified. Structural failures block documentation. Missing sections, components and upstream citation gaps require review. Offline runs use deterministic facts and have no model submission counts.
+
+The largest decoded members, extracted facts, evidence indexes and output packaging can consume significant memory. Azure blob downloads still use readall. Multi-gigabyte capacity and live remote operation require separate validation.
+
+### Reproduction
+
+Use Python 3.12, requirements.txt, pytest, Doxygen and Graphviz dot on PATH. The suite uses the bundled synthetic CLMAPP ZIP. It isolates local deployment settings and uses a mock HTTP transport for direct model scenarios.
+
+~~~powershell
+$env:SAVE_SYNTHETIC_REPORT = '1'
+.\.venv\Scripts\python.exe -m pytest -p no:cacheprovider -q --tb=short --show-capture=no --durations=5
+~~~
+
+The optional export writes .runtime/gap-validation/release.zip and trace.json. The test injects a first-attempt A2 timeout, exercises recovery and both review gates, publishes in a temporary local store and checks the results against known source facts.

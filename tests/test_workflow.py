@@ -10,7 +10,7 @@ from app.discovery import discover, unpack
 from app.store import LocalStore
 from app.workflow import PHASES, add_run, add_source, current, local_tick, new_project
 
-BENCHMARK = Path(__file__).resolve().parents[1] / "AS400_CLMAPP_Synthetic_Source.zip"
+BENCHMARK = Path(__file__).resolve().parent / "fixtures" / "AS400_CLMAPP_Synthetic_Source.zip"
 
 
 @pytest.fixture(scope="module")

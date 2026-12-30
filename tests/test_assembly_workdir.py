@@ -6,7 +6,7 @@ from app import assembly
 
 
 def test_package_workdir_is_retained_until_cleanup_for_a_new_run(monkeypatch):
-    root = Path(__file__).resolve().parents[1]
+    root = assembly.PACKAGE_ROOT
     monkeypatch.setattr(assembly, "ROOT", root)
     with assembly._package_workdir("run-current", 2) as workdir:
         assert workdir.parent == root / ".runtime" / "package-work"

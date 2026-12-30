@@ -7,8 +7,8 @@ from app.store import LocalStore, digest
 from app.workflow import add_run, add_source, command, commit, current, new_project, start_step
 
 
-def test_dox_approval_resumes_assembly_before_final_html_review():
-    root = Path(__file__).parent / ".dox-workflow-test"
+def test_dox_approval_resumes_assembly_before_final_html_review(tmp_path):
+    root = tmp_path / "dox"
     shutil.rmtree(root, ignore_errors=True)
     archive = io.BytesIO()
     with ZipFile(archive, "w") as source:

@@ -26,18 +26,20 @@ from .manual import (consolidate_risks, evidence_status, inventory_status, quali
 from .store import digest, encode
 
 
+PACKAGE_ROOT = None
+
+
 def cleanup_package_work(active_run_ids=()):
     """Remove retained renderer work for runs that are no longer active."""
-    root = ROOT / ".runtime" / "package-work"
+    root = (PACKAGE_ROOT or ROOT) / ".runtime" / "package-work"
     if not root.exists():
         return
     active = set(active_run_ids)
     for path in root.iterdir():
-        if path.is_symlink():
-            path.unlink()
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
             continue
         match = re.fullmatch(r"run-([A-Za-z0-9_-]+)-revision-\d+", path.name)
-        if match and match.group(1) in active:
+        if not match or match.group(1) in active:
             continue
         if path.is_dir():
             shutil.rmtree(path)
@@ -48,7 +50,7 @@ def cleanup_package_work(active_run_ids=()):
 @contextmanager
 def _package_workdir(run_id=None, revision=None):
     """Keep renderer inputs and outputs under a run-scoped workspace directory."""
-    root = ROOT / ".runtime" / "package-work"
+    root = (PACKAGE_ROOT or ROOT) / ".runtime" / "package-work"
     root.mkdir(parents=True, exist_ok=True)
     token = re.sub(r"[^A-Za-z0-9_-]", "_", str(run_id or "unassigned"))[:80]
     version = int(revision or 0)
@@ -180,7 +182,8 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     } for c in claims]
     documented = {ref["path"] for row in traces if row["section"] != "inventory" for ref in row["evidence"]}
     analyzed = set()
-    for output in (analysis or {}).values():
+    for role in ("A1", "A2"):
+        output = (analysis or {}).get(role, {})
         for item in [*output.get("claims", []), *output.get("dependencies", [])]:
             for key in item["evidence"]:
                 fact = facts.get(key) or (sources.resolve(key) if sources is not None else None)
@@ -798,6 +801,8 @@ def package(doc, snapshot=None, *, prepare_only=False, approved_dox=None):
         if "source_coverage_ledger" in doc:
             assets["source-coverage-ledger.json"] = encode(doc["source_coverage_ledger"])
             assets["member-coverage-ledger.json"] = encode(doc["member_coverage"])
+        if doc.get("quality", {}).get("repository_completeness"):
+            assets["pre-a3-completeness.json"] = encode(doc["quality"]["repository_completeness"])
         if doc.get("repository_manifest"):
             assets["repository-manifest.json"] = encode(doc["repository_manifest"])
         if doc.get("dependency_graph"):

@@ -33,7 +33,7 @@ Inspect a saved run's execution metadata with `trace`. Compare candidate and ref
 .\.venv\Scripts\python.exe -m app.cli agent-run $project --agent A3 --reason 'Review documentation synthesis against the saved A1/A2 outputs.'
 ```
 
-`agent-run` writes a separate, traceable result and does not advance or replace the main workflow artifacts. A3 requires the current run's completed, structurally valid A1/A2 outputs.
+`agent-run` writes a separate, traceable result and does not advance or replace the main workflow artifacts. A3 requires the current run's completed, structurally valid A1/A2 outputs. Independent A3 uses the latest successful A1 and A2 overrides for the same revision and source. Use the workflow rerun command to revise a publishable draft. See [limits, cleanup, checkpoints and validation](docs/repository-completeness.md).
 
 ## Local POC
 
@@ -49,7 +49,7 @@ py -3.12 -m venv .venv
 $env:APP_MODE = 'local'
 $env:APP_DATA = '.runtime/headless'
 $viewerPort = 8030
-.\.venv\Scripts\python.exe -m app.cli run AS400_CLMAPP_Synthetic_Source.zip --name 'CLMAPP' --interactive --port $viewerPort --timeout 14400
+.\.venv\Scripts\python.exe -m app.cli run tests/fixtures/AS400_CLMAPP_Synthetic_Source.zip --name 'CLMAPP' --interactive --port $viewerPort --timeout 14400
 ```
 
 ### Ingest a source folder from a remote VM

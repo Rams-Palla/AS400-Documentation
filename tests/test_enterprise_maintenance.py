@@ -49,7 +49,7 @@ def test_reviewed_aliases_consolidate_without_merging_technical_and_business_wor
 
 
 def test_renamed_benchmark_preserves_structural_behavior_and_evidence():
-    archive = Path(__file__).resolve().parents[1] / "AS400_CLMAPP_Synthetic_Source.zip"
+    archive = Path(__file__).resolve().parent / "fixtures" / "AS400_CLMAPP_Synthetic_Source.zip"
     replacements = {"CLMPROC": "RTEENTRY", "CLMBATCH": "RUNQUEUE", "PROCPR": "ROUTEPR",
                     "Process": "Route", "CLMPAYQ": "MAKEENTRY", "CPAY": "TENTRIES",
                     "PAYID": "ENTRYID", "NORESERVE": "NOSPACE", "'PQ'": "'EN'"}

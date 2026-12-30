@@ -754,7 +754,8 @@ def source_contexts(discovery, sources, feedback, sections, agent_id):
         if agent_id == "A1" and sources.paths[path]["kind"] in DDS:
             continue
         supplemental, provenance = source_support(discovery, sources, path, incoming, outgoing, limit=1800)
-        for group in batches(sources.spans(path), 8000):
+        from .config import BATCH_BYTES
+        for group in batches(sources.spans(path), BATCH_BYTES):
             optional = [hint for hint in hints[path] if group[0]["start"] <= hint["start"] <= group[-1]["end"]][:6]
             yield AgentContext(evidence=[*group, *supplemental], claims=[], feedback=feedback, sections=sections, scope=path,
                                static_hints=[*optional, *provenance[:6]], related_members=linked.get(path, [])[:8])
@@ -1661,7 +1662,7 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
         result["metrics"]["source_processing"] = source_processing_report(
             agent_id, sources, result, totals.get("execution_events", []))
     from .agent_validation import validate_agent_output
-    result["metrics"]["validation"] = validate_agent_output(agent_id, result, discovery, sources)
+    result["metrics"]["validation"] = validate_agent_output(agent_id, result, discovery, sources, prior if agent_id == "A3" else ())
     if agent_id == "A3" and section is None and application_scope and sources is not None and AGENT_RUNTIME == "direct":
         canonical = refine_operations(discovery, result, feedback, cache, sources, application_scope, prior,
                                       require_operations=False)

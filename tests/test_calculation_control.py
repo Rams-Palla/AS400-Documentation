@@ -9,7 +9,7 @@ from scripts.calculation_scenarios import outcome
 
 
 def benchmark_control(member, kind, selected=None):
-    source = Path(__file__).resolve().parents[1] / "AS400_CLMAPP_Synthetic_Source.zip"
+    source = Path(__file__).resolve().parent / "fixtures" / "AS400_CLMAPP_Synthetic_Source.zip"
     with ZipFile(source) as archive:
         path, = [name for name in archive.namelist() if name.rsplit("/", 1)[-1] == member]
         lines = archive.read(path).decode("utf-8-sig").splitlines()

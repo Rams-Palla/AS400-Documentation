@@ -7,7 +7,7 @@ from app.source_evidence import SourceEvidence
 
 
 def test_benchmark_keeps_queueing_and_issuance_formulas_and_guard_order_distinct():
-    raw = (Path(__file__).resolve().parents[1] / "AS400_CLMAPP_Synthetic_Source.zip").read_bytes()
+    raw = (Path(__file__).resolve().parent / "fixtures" / "AS400_CLMAPP_Synthetic_Source.zip").read_bytes()
     source = SourceEvidence(raw, discover(raw))
     definitions = {
         "CLMPAYQ": (("amt+pend+paid", 28, 29), ("amt+pend+paid>reserve", "amt+pend+paid>net")),

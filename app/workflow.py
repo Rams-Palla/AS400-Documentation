@@ -3,7 +3,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import datetime, timezone
-from functools import lru_cache
+from .store import data_size, source_data
 from uuid import uuid4
 
 from .agents import local_review, run_agent
@@ -48,11 +48,11 @@ def add_source(store, project_id, file_name, data, origin, actor):
     project = store.get(project_id)
     if current(project) and current(project)["status"] not in {"published", "cancelled", "failed"}:
         raise Conflict("Finish or cancel the current run before replacing its source.")
-    contents = unpack(data)
+    contents = unpack(data, validate_only=True)
     sha = digest(data)
     key = f"{project_id}/sources/{sha}.zip"
     store.put(key, data)
-    source = {"name": file_name, "key": key, "sha256": sha, "origin": origin, "bytes": len(data),
+    source = {"name": file_name, "key": key, "sha256": sha, "origin": origin, "bytes": data_size(data),
               "files": len(contents), "uploaded": timestamp(), "uploaded_by": actor}
     def apply(p):
         if current(p) and current(p)["status"] not in {"published", "cancelled", "failed"}:
@@ -158,7 +158,6 @@ def get_input(store, run, phase):
     return read_json(store, run["artifacts"][phase]["key"])
 
 
-@lru_cache(maxsize=1)
 def pipeline_code_signature():
     """Fingerprint production code and versioned prompts without reading secrets."""
     paths = sorted([*(ROOT / "app").rglob("*.py"), ROOT / "requirements.txt",
@@ -168,12 +167,13 @@ def pipeline_code_signature():
 
 
 def phase_checkpoint_key(project, run, task, agent, discovery, sources, feedback, *, prior=None, section=None):
+    from .config import BATCH_BYTES
     model = run.get("direct_model") if run_agent_runtime(run) == "direct" else None
     if run_agent_runtime(run) == "direct" and model is None:
         model = direct_settings()
     cached_prior = ([{key: value for key, value in row.items() if key != "metrics"} for row in prior]
                     if isinstance(prior, list) else prior)
-    identity = ["agent-phase-checkpoint-v1", task["phase"], agent, run["source"]["sha256"],
+    identity = ["agent-phase-checkpoint-v2", BATCH_BYTES, task["phase"], agent, run["source"]["sha256"],
                 digest(encode(discovery)), sources.policy_signature if sources else None,
                 run_agent_runtime(run), MODE, run.get("analysis_input"), model,
                 pipeline_code_signature(), feedback, project["name"], section,
@@ -189,6 +189,8 @@ def run_cached_agent(store, key, run, agent, produce):
         if checkpoint.get("fingerprint") != key.rsplit("/", 1)[-1][:-5]:
             raise ValueError("Agent checkpoint fingerprint does not match its storage key.")
         result = checkpoint["result"]
+        if checkpoint.get("checksum") != digest(encode(result)):
+            raise Conflict("Agent checkpoint checksum mismatch.")
         metrics = dict(result.get("metrics", {}))
         avoided = int(metrics.get("requests", 0))
         metrics.update(requests=0, input_tokens=0, output_tokens=0, estimated_cost=0,
@@ -201,7 +203,9 @@ def run_cached_agent(store, key, run, agent, produce):
         return result
     report("agent_started", agent=agent)
     result = produce()
-    checkpoint = {"fingerprint": key.rsplit("/", 1)[-1][:-5], "run_id": run["id"],
+    if result.get("metrics", {}).get("validation", {}).get("status") == "FAILED":
+        return result
+    checkpoint = {"checksum": digest(encode(result)), "fingerprint": key.rsplit("/", 1)[-1][:-5], "run_id": run["id"],
                   "revision": run["revision"], "result": result}
     store.put(key, encode(checkpoint))
     report("agent_completed", agent=agent)
@@ -255,14 +259,14 @@ def _execute(store, task, agent=None):
     quality = {}
     bundle = None
     if phase == "ingestion":
-        contents = unpack(store.read(run["source"]["key"]))
+        contents = unpack(source_data(store, run["source"]["key"]), validate_only=True)
         result = {"source": run["source"], "validated_files": len(contents)}
     elif phase == "discovery":
         from .source_cache import ensure_source_cache, load_discovery
         from .repository_manifest import build_manifest, dependency_graph
         result, archive, discovery_cache = load_discovery(store, task["project_id"], run["source"])
         source_cache = ensure_source_cache(store, task["project_id"], run["source"], result, archive)
-        result["repository_manifest"] = build_manifest(result, archive)
+        result["repository_manifest"] = build_manifest(result, archive if archive is not None else source_data(store, run["source"]["key"]))
         result["dependency_graph"] = dependency_graph(result)
         manifest_key = base + "/repository-manifest.json"
         graph_key = base + "/dependency-graph.json"
@@ -296,6 +300,8 @@ def _execute(store, task, agent=None):
         if phase == "documentation":
             prior = get_input(store, run, "analysis")
             gate = prior.get("completeness_gate")
+            if discovery.get("repository_manifest") and not gate:
+                raise Conflict("Missing pre-A3 report. Rerun analysis.")
             if gate and gate.get("status") == "BLOCKED":
                 raise Conflict("Pre-A3 completeness gate is BLOCKED: " + "; ".join(gate.get("blockers", [])))
             selected = run.get("documentation_rework")
@@ -338,8 +344,10 @@ def _execute(store, task, agent=None):
                 if source_cache_metrics:
                     result["metrics"]["source_file_cache"] = source_cache_metrics
             from .agent_validation import validate_agent_output
-            validation = validate_agent_output("A3", result, discovery, sources)
+            validation = validate_agent_output("A3", result, discovery, sources, inputs)
             result.setdefault("metrics", {})["validation"] = validation
+            if limitation:
+                result["gaps"] = list(dict.fromkeys([*result["gaps"], *limitation]))
             if validation["status"] == "FAILED":
                 raise Conflict("A3 output failed deterministic source-reference validation.")
             if selected and not (material or calculations or operations or narratives):
@@ -365,7 +373,7 @@ def _execute(store, task, agent=None):
             result["metrics"] = {"runtime": result["method"], "requests": 0, "input_tokens": 0, "output_tokens": 0}
         runtime = result["metrics"]
     elif phase == "assembly":
-        snapshot = sources or SourceEvidence(store.read(run["source"]["key"]), discovery)
+        snapshot = sources or SourceEvidence(source_data(store, run["source"]["key"]), discovery)
         if run.get("dox_approval"):
             staged = run["artifacts"].get("assembly")
             approval = run["dox_approval"]
@@ -408,7 +416,7 @@ def _execute(store, task, agent=None):
             result["quality"]["evidence_validation"] = run["artifacts"]["evidence"]["runtime"]
             result["quality"]["validation_profile"] = run.get("validation_profile", "existing")
             if run_agent_runtime(run) == "direct":
-                provenance = {**run["artifacts"]["analysis"]["runtime"],
+                provenance = {**{role: run["artifacts"]["analysis"]["runtime"][role] for role in ("A1", "A2")},
                               "A3": run["artifacts"]["documentation"]["runtime"]}
                 result["quality"]["model_execution"] = {"runtime": "direct", "roles": provenance,
                     "provider": "Azure OpenAI", "orchestration": MODE, "engine": "Microsoft Agent Framework",
@@ -482,6 +490,11 @@ def execution_trace(store, project, run_id=None):
                 artifact_key = record["output_artifact_ref"]
                 artifact = read_json(store, artifact_key)
                 if isinstance(artifact, dict) and isinstance(artifact.get("metrics"), dict):
+                    metrics = artifact["metrics"]
+                    record.update(validation=metrics.get("validation"), duration_ms=metrics.get("duration_ms"),
+                                  retries=metrics.get("validation_retries", 0),
+                                  source_processing=metrics.get("source_processing", {}).get("summary"),
+                                  checkpoint_reused=metrics.get("phase_checkpoint_reused", False))
                     record["agent_execution_events"] = artifact["metrics"].get("execution_events", [])
                     record["tool_invocations"] = artifact["metrics"].get("tool_call_details", [])
             if records:
@@ -521,11 +534,21 @@ def run_agent_independently(store, project_id, agent, reason, actor):
     check_run_runtime(run)
     discovery = get_input(store, run, "discovery")
     prior = []
+    overrides = {}
     if agent == "A3":
         analysis_artifact = run.get("artifacts", {}).get("analysis")
         if not analysis_artifact:
             raise Conflict("A3 requires completed A1 and A2 outputs from this source revision.")
         analysis = read_json(store, analysis_artifact["key"])
+        for event in run.get("agent_reruns", []):
+            if (event["agent"] in {"A1", "A2"} and event["status"] == "SUCCEEDED"
+                    and event.get("revision") == run.get("revision")
+                    and event["source_sha256"] == run["source"]["sha256"]):
+                overrides[event["agent"]] = event["artifact_ref"]
+        if overrides or discovery.get("repository_manifest", {}).get("summary"):
+            from .agent_validation import completeness_gate
+            analysis.update({key: read_json(store, ref) for key, ref in overrides.items()})
+            analysis["completeness_gate"] = completeness_gate(discovery, analysis)
         if analysis.get("completeness_gate", {}).get("status") == "BLOCKED":
             raise Conflict("A3 cannot run because the persisted pre-A3 completeness gate is BLOCKED.")
         prior = [analysis.get("A1", {}), analysis.get("A2", {})]
@@ -543,14 +566,19 @@ def run_agent_independently(store, project_id, agent, reason, actor):
     execution_id = uuid4().hex
     base = f'{project_id}/{run["id"]}/agent-reruns/{execution_id}'
     started = timestamp()
-    record = {"id": execution_id, "agent": agent, "status": "RUNNING", "reason": reason.strip(),
+    record = {"revision": run.get("revision"), "id": execution_id, "agent": agent, "status": "RUNNING", "reason": reason.strip(),
               "actor": actor, "started": started, "source_sha256": run["source"]["sha256"],
               "input_refs": {"discovery": run["artifacts"]["discovery"]["key"]}}
     if agent == "A3":
+        record["input_refs"].update(overrides)
         record["input_refs"]["analysis"] = run["artifacts"]["analysis"]["key"]
     store.put(base + "/started.json", encode(record))
     def register(p):
         target = by_run(p, run["id"])
+        if (target.get("revision") != run.get("revision") or target["status"] != run["status"]
+                or target.get("agent_reruns", []) != run.get("agent_reruns", [])
+                or any(item["status"] == "RUNNING" for item in target.get("agent_reruns", []))):
+            raise Conflict("Run changed or another independent execution is active.")
         target.setdefault("agent_reruns", []).append({**record, "artifact_ref": None})
     store.edit(project_id, register)
     try:
@@ -559,7 +587,7 @@ def run_agent_independently(store, project_id, agent, reason, actor):
         if cache_metrics:
             result.setdefault("metrics", {})["source_file_cache"] = cache_metrics
         validation = result.get("metrics", {}).get("validation", {})
-        if validation.get("status") == "FAILED":
+        if validation.get("status") != "PASSED":
             raise Conflict(f"{agent} output failed deterministic source-reference validation.")
         artifact_ref = base + f"/{agent}-data.json"
         store.put(artifact_ref, encode(result))
@@ -574,7 +602,8 @@ def run_agent_independently(store, project_id, agent, reason, actor):
     final = {**record, "status": status, "completed": completed, "duration_ms": round(
         (datetime.fromisoformat(completed) - datetime.fromisoformat(started)).total_seconds() * 1000),
         "artifact_ref": artifact_ref, "validation": (result or {}).get("metrics", {}).get("validation"),
-        "error": error}
+        "error": error, "supersedes": [item["id"] for item in run.get("agent_reruns", [])
+            if status == "SUCCEEDED" and item["agent"] == "A3" and item["status"] == "SUCCEEDED"]}
     store.put(base + "/result.json", encode(final))
     def finish(p):
         target = by_run(p, run["id"])

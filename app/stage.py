@@ -1,4 +1,8 @@
 """Stream a remote source directory over OpenSSH and validate it locally."""
+import logging
+from threading import Timer
+from tempfile import TemporaryFile
+import time
 import re
 import shlex
 import shutil
@@ -8,7 +12,8 @@ from pathlib import Path
 from pathlib import PurePosixPath
 from tempfile import TemporaryDirectory
 
-from .intake import snapshot
+from .config import MAX_FILES, MAX_EXPANDED, SSH_TIMEOUT, EXTRACT_TIMEOUT, MIN_FREE
+from .intake import staged_files
 
 
 def stage(host, user, port, remote, destination, identity, known_hosts):
@@ -31,19 +36,23 @@ def stage(host, user, port, remote, destination, identity, known_hosts):
         workspace = Path(folder)
         shutil.copyfile(known_hosts, workspace / "pinned_hosts")
         (workspace / "ssh-config").touch()
-        archive_path = workspace / "source.tar"
         payload = workspace / "payload"
         payload.mkdir()
-        remote_command = f"tar -C {shlex.quote(remote)} -cf - ."
+        quoted = shlex.quote(remote)
+        remote_command = (f"command -v tar >/dev/null || exit 127; "
+                          f"test -r {quoted} && test -x {quoted} || exit 126; exec tar -C {quoted} -cf - .")
         args = [tool, "-F", "ssh-config", "-p", str(port), "-i", str(identity),
                 "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes",
                 "-o", "UserKnownHostsFile=pinned_hosts", "-o", "GlobalKnownHostsFile=none",
                 "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=15", f"{user}@{host}"]
+        logging.getLogger(__name__).info("SSH executable=%s host=%s user=%s port=%d remote=%s destination=%s",
+                                         tool, host, user, port, remote, destination)
+        if shutil.disk_usage(workspace).free < MIN_FREE:
+            raise ValueError("Insufficient SSH staging disk space.")
         args.append(remote_command)
-        with archive_path.open("wb") as stream:
-            subprocess.run(args, cwd=workspace, stdout=stream, timeout=240, check=True)
-        _extract_source_tar(archive_path, payload)
-        snapshot(payload)
+        _transfer(args, workspace, payload)
+        if not any(staged_files(payload)):
+            raise ValueError("Empty SSH source folder.")
         if destination.exists() or destination.is_symlink():
             raise ValueError("The destination already exists.")
         try:
@@ -54,11 +63,48 @@ def stage(host, user, port, remote, destination, identity, known_hosts):
     return destination
 
 
+def _transfer(args, workspace, payload):
+    """Stream the SSH channel into a private directory and wait for remote success."""
+    with TemporaryFile(dir=workspace) as errors, subprocess.Popen(
+            args, cwd=workspace, stdout=subprocess.PIPE, stderr=errors) as process:
+        timer = Timer(SSH_TIMEOUT, process.kill)
+        timer.start()
+        try:
+            try:
+                _extract_source_tar(process.stdout, payload)
+            except tarfile.TarError as exc:
+                process.stdout.close()
+                if process.wait() == 0:
+                    raise ValueError("SSH returned an invalid TAR stream.") from exc
+            finally:
+                process.stdout.close()
+            code = process.wait()
+            if not timer.is_alive():
+                raise ValueError("SSH transfer timed out.")
+            if code:
+                errors.seek(0)
+                message = errors.read(8192).lower()
+                reason = ("host key verification" if b"host key" in message else
+                          "authentication or read permissions" if b"permission denied" in message or code == 126 else
+                          "remote tar unavailable" if code == 127 else
+                          "connection" if code == 255 else "remote tar or source path")
+                raise ValueError(f"SSH failed during {reason} (exit {code}).")
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
+
+
 def _extract_source_tar(archive_path, destination):
     """Extract only regular files and directories from a streamed source tar."""
     root = destination.resolve()
-    with tarfile.open(archive_path, mode="r|*") as archive:
-        for member in archive:
+    start = time.monotonic()
+    count = total = 0
+    options = {"fileobj": archive_path} if hasattr(archive_path, "read") else {"name": archive_path}
+    with tarfile.open(mode="r|", **options) as archive:
+        for index, member in enumerate(archive, 1):
+            if index > MAX_FILES * 2 + 1 or time.monotonic() - start > EXTRACT_TIMEOUT:
+                raise ValueError("SSH extraction exceeded entry or time limit.")
             raw_name = member.name
             path = PurePosixPath(raw_name)
             parts = path.parts
@@ -74,12 +120,21 @@ def _extract_source_tar(archive_path, destination):
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
+                count += 1
+                total += member.size
+                if count > MAX_FILES or total > MAX_EXPANDED:
+                    raise ValueError("SSH source exceeds file or expanded-size limit.")
+                if shutil.disk_usage(root).free < MIN_FREE + member.size:
+                    raise ValueError("Insufficient SSH extraction disk space.")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 source = archive.extractfile(member)
                 if source is None:
                     raise ValueError("The remote source archive contains an unreadable file.")
                 with source, target.open("xb") as output:
-                    shutil.copyfileobj(source, output)
+                    while chunk := source.read(262144):
+                        if time.monotonic() - start > EXTRACT_TIMEOUT:
+                            raise ValueError("SSH extraction timed out.")
+                        output.write(chunk)
             else:
                 raise ValueError("The remote source archive contains a link or special file.")
 

@@ -7,7 +7,7 @@ from functools import lru_cache
 
 from .config import ROOT
 from .source_evidence import SourceEvidence
-from .store import digest, encode
+from .store import digest, encode, source_data, data_size
 
 CACHE_SCHEMA = "decoded-source-v1"
 _LOAD_LOCK = Lock()
@@ -39,13 +39,13 @@ def load_discovery(store, project_id, source):
         if result.get("archive_sha256") != source["sha256"]:
             raise ValueError("Discovery checkpoint does not match the source archive.")
         return result, None, {"status": "persistent-hit", "archive_reads": 0}
-    archive = store.read(source["key"])
+    archive = source_data(store, source["key"])
     if digest(archive) != source["sha256"]:
         raise ValueError("Stored source archive does not match its recorded fingerprint.")
     result = discover(archive)
     store.put(key, encode(result))
     return result, archive, {"status": "created", "archive_reads": 1,
-                             "archive_bytes_read": len(archive)}
+                             "archive_bytes_read": data_size(archive)}
 
 
 def cache_index_key(project_id, source_sha256, discovery, policy_signature):
@@ -68,8 +68,8 @@ def _write_cache(store, project_id, source, discovery, archive):
 
     archive_reads = 0
     if archive is None:
-        archive = store.read(source["key"])
-        archive_reads = len(archive)
+        archive = source_data(store, source["key"])
+        archive_reads = data_size(archive)
     snapshot = SourceEvidence(archive, discovery)
     folder = index_key.rsplit("/", 1)[0]
     entries = {}
@@ -102,8 +102,9 @@ def _load_cached_source(store, index_key, source_sha256, policy_signature, expec
     if (index.get("schema") != CACHE_SCHEMA or index.get("source_sha256") != source_sha256
             or index.get("policy_signature") != policy_signature):
         raise ValueError("Persistent source cache identity does not match the active source.")
-    records = {}
-    for path, entry in index["entries"].items():
+    @lru_cache(maxsize=16)
+    def load_member(path):
+        entry = index["entries"][path]
         payload = store.read(entry["key"])
         if digest(payload) != entry["payload_sha256"]:
             raise ValueError("Persistent source cache member checksum mismatch.")
@@ -111,8 +112,11 @@ def _load_cached_source(store, index_key, source_sha256, policy_signature, expec
         if (record.get("path") != path or record.get("sha256") != entry["source_sha256"]
                 or len(record.get("lines", [])) != entry["line_count"]):
             raise ValueError("Persistent source cache member does not match its index.")
-        records[path] = record["lines"]
-    return SourceEvidence.from_cached_lines(json.loads(inventory_payload), policy_signature, records)
+        if not all(isinstance(line, str) for line in record["lines"]):
+            raise ValueError("Cached lines must contain text.")
+        return tuple(record["lines"])
+    return SourceEvidence.from_cached_lines(json.loads(inventory_payload), policy_signature,
+                                            index["entries"], loader=load_member)
 
 
 def load_source_evidence(store, project_id, source, discovery):
@@ -120,12 +124,13 @@ def load_source_evidence(store, project_id, source, discovery):
     index_key, identity = cache_index_key(project_id, source["sha256"], discovery, policy)
     if store.exists(index_key):
         inventory_payload = encode({"archive_sha256": discovery["archive_sha256"],
+                                    "repository_manifest": discovery.get("repository_manifest", {}),
                                     "inventory": discovery["inventory"]}).decode()
         with _LOAD_LOCK:
             snapshot = _load_cached_source(store, index_key, source["sha256"], policy,
                                            encode(identity).decode(), inventory_payload)
         return snapshot, {"status": "persistent-hit", "members": len(snapshot.paths), "archive_reads": 0}
-    archive = store.read(source["key"])
+    archive = source_data(store, source["key"])
     snapshot = SourceEvidence(archive, discovery)
     result = _write_cache(store, project_id, source, discovery, archive)
     return snapshot, {"status": result["status"], "members": result["members"],

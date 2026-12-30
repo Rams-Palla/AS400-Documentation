@@ -1,4 +1,5 @@
 import copy
+import shutil
 import hashlib
 import json
 import os
@@ -11,7 +12,18 @@ from .config import DATA, MODE, credential, required
 
 
 def digest(data):
+    if isinstance(data, Path):
+        with data.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
     return hashlib.sha256(data).hexdigest()
+
+
+def source_data(store, key):
+    return store.root / "blobs" / key if isinstance(store, LocalStore) else store.read(key)
+
+
+def data_size(data):
+    return data.stat().st_size if isinstance(data, Path) else len(data)
 
 
 def encode(value):
@@ -24,7 +36,9 @@ class Conflict(ValueError):
 
 class LocalStore:
     def __init__(self, root):
-        self.root = Path(root)
+        self.root = Path(root).absolute()
+        if os.name == "nt" and self.root.drive.endswith(":"):
+            self.root = Path("\\\\?\\" + str(self.root))
         self.root.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -69,7 +83,10 @@ class LocalStore:
             if not path.exists():
                 tmp = path.with_name(uuid4().hex + ".tmp")
                 try:
-                    tmp.write_bytes(data)
+                    if isinstance(data, Path):
+                        shutil.copyfile(data, tmp)
+                    else:
+                        tmp.write_bytes(data)
                     os.replace(tmp, path)
                 finally:
                     tmp.unlink(missing_ok=True)
@@ -139,7 +156,11 @@ class AzureStore:
     def put(self, key, data):
         from azure.core.exceptions import ResourceExistsError
         try:
-            self.blobs.upload_blob(key, data)
+            if isinstance(data, Path):
+                with data.open("rb") as stream:
+                    self.blobs.upload_blob(key, stream)
+            else:
+                self.blobs.upload_blob(key, data)
         except ResourceExistsError:
             pass
 

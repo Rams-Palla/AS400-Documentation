@@ -1,5 +1,7 @@
 """Create an immutable source snapshot from a ZIP or a staged read-only directory."""
-import io
+import tempfile
+import shutil
+from .config import MAX_FILES, MIN_FREE
 import os
 import stat
 from pathlib import Path
@@ -31,17 +33,9 @@ def staged_files(root):
                 raise ValueError("Mapped sources must contain only regular files and directories.")
             count += 1
             total += before.st_size
-            if count > 4000 or total > MAX_EXPANDED:
+            if count > MAX_FILES or total > MAX_EXPANDED:
                 raise ValueError("Mapped source exceeds the file or expanded-size limit.")
-            with path.open("rb") as source:
-                opened = os.fstat(source.fileno())
-                if not os.path.samestat(before, opened):
-                    raise ValueError("A mapped source file changed during snapshotting.")
-                content = source.read(before.st_size + 1)
-                after = os.fstat(source.fileno())
-            if len(content) != before.st_size or after.st_mtime_ns != before.st_mtime_ns:
-                raise ValueError("A mapped source file changed during snapshotting.")
-            yield path.relative_to(root).as_posix(), content
+            yield path.relative_to(root).as_posix(), path, before
 
 
 def staged_directories(root):
@@ -56,29 +50,54 @@ def staged_directories(root):
             yield path.relative_to(root).as_posix()
 
 
-def snapshot(source):
+def snapshot(source, *, workspace=None):
     source = Path(source).expanduser().absolute()
     info = source.lstat()
     if not regular(info):
         raise ValueError("Select the actual mapped folder or ZIP path.")
+    if workspace is None:
+        with tempfile.TemporaryDirectory() as folder:
+            name, path, origin = snapshot(source, workspace=folder)
+            return name, path.read_bytes(), origin
+    data = Path(workspace) / "snapshot.zip"
+    if shutil.disk_usage(workspace).free < MIN_FREE:
+        raise ValueError("Insufficient snapshot disk space.")
     if stat.S_ISDIR(info.st_mode):
-        memory = io.BytesIO()
-        with ZipFile(memory, "w", compression=ZIP_DEFLATED) as archive:
-            for relative, content in staged_files(source):
-                archive.writestr(ZipInfo(relative), content, compress_type=ZIP_DEFLATED)
-                if memory.tell() > MAX_ARCHIVE:
-                    raise ValueError("Mapped source exceeds the snapshot size limit.")
-            for relative in staged_directories(source):
-                info = ZipInfo(relative.rstrip("/") + "/")
-                info.external_attr = (stat.S_IFDIR | 0o755) << 16
-                archive.writestr(info, b"")
-        data, origin = memory.getvalue(), "mapped folder"
+        origin = "mapped folder"
+        with ZipFile(data, "x", compression=ZIP_DEFLATED) as archive:
+            for relative, path, before in staged_files(source):
+                entry = ZipInfo(relative)
+                entry.compress_type = ZIP_DEFLATED
+                entry.file_size = before.st_size
+                with path.open("rb") as stream, archive.open(entry, "w") as output:
+                    if not os.path.samestat(before, os.fstat(stream.fileno())):
+                        raise ValueError("Mapped source changed before opening.")
+                    remaining = before.st_size
+                    while remaining:
+                        chunk = stream.read(min(262144, remaining))
+                        if not chunk:
+                            raise ValueError("Mapped source truncated during snapshot.")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                        if archive.fp.tell() > MAX_ARCHIVE:
+                            raise ValueError("Snapshot exceeds archive limit.")
+                    if stream.read(1) or os.fstat(stream.fileno()).st_mtime_ns != before.st_mtime_ns:
+                        raise ValueError("Mapped source changed during snapshot.")
+            for index, relative in enumerate(staged_directories(source), 1):
+                if index > MAX_FILES:
+                    raise ValueError("Too many source directories.")
+                archive.writestr(ZipInfo(relative + "/"), b"")
     elif stat.S_ISREG(info.st_mode) and source.suffix.lower() == ".zip":
-        with source.open("rb") as stream:
-            data = stream.read(MAX_ARCHIVE + 1)
+        if info.st_size > MAX_ARCHIVE:
+            raise ValueError("ZIP exceeds archive limit.")
+        with source.open("rb") as stream, data.open("xb") as output:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise ValueError("Source ZIP changed before opening.")
+            shutil.copyfileobj(stream, output, 262144)
+            if stream.tell() != info.st_size or os.fstat(stream.fileno()).st_mtime_ns != info.st_mtime_ns:
+                raise ValueError("Source ZIP changed during snapshot.")
         origin = "zip"
     else:
         raise ValueError("Select a source folder or a .zip file.")
-    unpack(data)
+    unpack(data, validate_only=True)
     return source.name, data, origin
-

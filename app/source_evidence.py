@@ -130,7 +130,7 @@ class SourceEvidence:
         self.archive_sha256 = discovery["archive_sha256"]
         self.policy = os.getenv("IBMI_SQL_EVIDENCE_POLICY", "structured")
         self.policy_signature = self.current_policy_signature()
-        self.files = unpack(archive)
+        self.files = unpack(archive, lazy=True)
         self.metadata = manifest(self.files)
         self.repository_manifest = discovery.get("repository_manifest", {})
         self.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
@@ -144,7 +144,7 @@ class SourceEvidence:
         self.spans = lru_cache(maxsize=128)(self._spans)
 
     @classmethod
-    def from_cached_lines(cls, discovery, policy_signature, cached_lines):
+    def from_cached_lines(cls, discovery, policy_signature, cached_lines, loader=None):
         """Create an evidence view from integrity-checked project-scoped file entries."""
         if policy_signature != cls.current_policy_signature():
             raise ValueError("Cached source evidence uses a different redaction policy.")
@@ -162,12 +162,18 @@ class SourceEvidence:
         instance.ids = {}
         instance._decoded_lines = {}
         for path, row in instance.paths.items():
+            if loader:
+                instance.ids[digest(path.encode())[:32]] = path
+                instance.members[row["member"].casefold()].append(path)
+                continue
             lines = tuple(cached_lines[path])
             if (len(lines) != row["line_count"] or not all(isinstance(line, str) for line in lines)):
                 raise ValueError("Cached source line count does not match the discovery inventory.")
             instance._decoded_lines[path] = lines
             instance.ids[digest(path.encode())[:32]] = path
             instance.members[row["member"].casefold()].append(path)
+        if loader:
+            instance.lines = loader
         instance.spans = lru_cache(maxsize=128)(instance._spans)
         return instance
 
@@ -184,6 +190,8 @@ class SourceEvidence:
         lines = body.splitlines()
         if len(lines) != row["line_count"]:
             raise ValueError("Decoded source line count does not match the inventory.")
+        if len(self._decoded_lines) >= 16:
+            self._decoded_lines.pop(next(iter(self._decoded_lines)))
         self._decoded_lines[path] = tuple(lines)
         return self._decoded_lines[path]
 

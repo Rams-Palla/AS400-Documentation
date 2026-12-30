@@ -12,7 +12,7 @@ from app.intake import snapshot
 from app.source_evidence import SourceEvidence
 from app.store import LocalStore, digest
 
-BENCHMARK = Path(__file__).resolve().parents[1] / "AS400_CLMAPP_Synthetic_Source.zip"
+BENCHMARK = Path(__file__).resolve().parent / "fixtures" / "AS400_CLMAPP_Synthetic_Source.zip"
 
 
 def test_mapped_snapshot_preserves_members_and_remains_immutable(tmp_path):
@@ -82,7 +82,7 @@ def test_published_maintenance_reference_keeps_source_round_trip_and_impact(tmp_
         archive.writestr("DEMO/QRPGLESRC/ACCOUNT.RPGLE",
                          "**free\ndcl-pi *n packed(7:0);\n  id char(12) const;\nend-pi;\nreturn 0;\n")
     assert cli.main(["run", str(source)]) == 0
-    result = json.loads(capsys.readouterr().out)
+    result = approve_source(capsys)
     project = result["project"]
     assert cli.main(["approve", project, "--revision", "1"]) == 0
     capsys.readouterr()
@@ -126,7 +126,7 @@ def test_cli_review_handoff_and_version_gated_publication(tmp_path, monkeypatch,
     with monkeypatch.context() as start_only:
         start_only.setattr(cli, "wait_run", verify_start_notice)
         assert cli.main(["run", str(BENCHMARK), "--name", "Generic IBM i documentation"]) == 0
-    first = json.loads(capsys.readouterr().out)
+    first = approve_source(capsys)
     project = first["project"]
     assert first["status"] == "awaiting_review"
     (tmp_path / "review.txt").write_text("Review highlights.", encoding="utf-8")
@@ -152,7 +152,7 @@ def test_cli_review_handoff_and_version_gated_publication(tmp_path, monkeypatch,
     assert cli.main(["rerun", project, "--phase", "documentation", "--item", item]) == 1
     assert "required phase" in capsys.readouterr().err
     assert cli.main(["rerun", project, "--phase", "discovery", "--item", item]) == 0
-    assert json.loads(capsys.readouterr().out)["revision"] == 2
+    assert approve_source(capsys)["revision"] == 2
     assert cli.main(["approve", project, "--revision", "1"]) == 1
     capsys.readouterr()
     assert cli.main(["approve", project, "--revision", "2"]) == 0
@@ -203,14 +203,23 @@ def test_ssh_tar_handoff_uses_pinned_host_and_extracts_only_source_files(monkeyp
         assert "-p" in command and command[command.index("-p") + 1] == "22"
         assert "StrictHostKeyChecking=yes" in command
         assert "UserKnownHostsFile=pinned_hosts" in command
-        assert command[-1] == "tar -C /exports/application -cf - ."
+        assert command[-1].endswith("exec tar -C /exports/application -cf - .")
         data = b"**free\nreturn;\n"
         with tarfile.open(fileobj=stdout, mode="w") as archive:
             item = tarfile.TarInfo("PROGRAM.RPGLE")
             item.size = len(data)
             archive.addfile(item, io.BytesIO(data))
 
-    monkeypatch.setattr(stage.subprocess, "run", transfer)
+    from unittest.mock import MagicMock
+    def popen(command, cwd, **kwargs):
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.stdout = io.BytesIO()
+        transfer(command, cwd, process.stdout)
+        process.stdout.seek(0)
+        process.wait.return_value = 0
+        return process
+    monkeypatch.setattr(stage.subprocess, "Popen", popen)
     try:
         target = stage.stage("fixture.example", "reader", 22, "/exports/application", root / "staged", key, hosts)
         assert snapshot(target)[2] == "mapped folder"
@@ -260,3 +269,10 @@ def test_source_lookup_is_archive_scoped_and_verifies_member_hashes(tmp_path):
             entry["sha256"] = "0" * 64
     with pytest.raises(ValueError, match="member does not match"):
         SourceEvidence(data, discovery).spans("A/SHOW.RPGLE")
+
+
+def approve_source(capsys):
+    prepared = json.loads(capsys.readouterr().out)
+    assert prepared["status"] == "awaiting_dox_review", prepared.get("error")
+    assert cli.main(["approve", prepared["project"], "--revision", str(prepared["revision"])]) == 0
+    return json.loads(capsys.readouterr().out)

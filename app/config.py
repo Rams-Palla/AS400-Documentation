@@ -12,8 +12,21 @@ AGENT_RUNTIME = os.getenv("AGENT_RUNTIME", "direct" if MODE == "azure" else "det
 if AGENT_RUNTIME not in {"deterministic", "direct"} or MODE == "azure" and AGENT_RUNTIME != "direct":
     raise RuntimeError("AGENT_RUNTIME must be deterministic or direct. Azure mode requires direct.")
 DATA = Path(os.getenv("APP_DATA", str(ROOT / ".runtime/headless"))).resolve()
-MAX_ARCHIVE = 25 * 1024 * 1024
-MAX_EXPANDED = 100 * 1024 * 1024
+def limit(name, default, minimum=1):
+    value = os.getenv(name, str(default))
+    if not value.isdecimal() or int(value) < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return int(value)
+
+
+MAX_ARCHIVE = limit("SOURCE_MAX_ARCHIVE_BYTES", 25 * 1024 * 1024)
+MAX_EXPANDED = limit("SOURCE_MAX_EXPANDED_BYTES", 100 * 1024 * 1024)
+MAX_FILES = limit("SOURCE_MAX_FILES", 4000)
+SSH_TIMEOUT = limit("SOURCE_SSH_TIMEOUT", 240)
+EXTRACT_TIMEOUT = limit("SOURCE_EXTRACT_TIMEOUT", 240)
+MIN_FREE = limit("SOURCE_MIN_FREE_BYTES", 0, 0)
+RETENTION = limit("SOURCE_RETENTION_SECONDS", 0, 0)
+BATCH_BYTES = limit("SOURCE_BATCH_BYTES", 8000, 1024)
 
 
 def required(*names):

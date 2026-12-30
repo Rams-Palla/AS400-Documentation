@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from .staging_lifecycle import staging
 import time
 from contextlib import contextmanager, nullcontext
 from threading import Thread
@@ -111,19 +111,24 @@ def start(store, args, actor):
     if MODE == "local" and AGENT_RUNTIME == "direct":
         from .direct import direct_settings
         direct_settings()
-    name, data, origin = snapshot(args.source)
+    DATA.mkdir(parents=True, exist_ok=True)
     if args.project:
         project_id = args.project
     else:
         project = new_project(args.name, "CLI documentation run", actor)
         store.create(project)
         project_id = project["id"]
-    staged = add_source(store, project_id, name, data, origin, actor)
-    project = add_run(store, project_id, [], actor, source_sha=staged["source"]["sha256"])
+    with staging(DATA) as (workspace, bind):
+        name, data, origin = snapshot(args.source, workspace=workspace)
+        staged = add_source(store, project_id, name, data, origin, actor)
+        project = add_run(store, project_id, [], actor, source_sha=staged["source"]["sha256"])
+        bind(current(project)["id"])
+        if hasattr(args, "bind_remote"):
+            args.bind_remote(current(project)["id"])
     run_id = current(project)["id"]
     from .assembly import cleanup_package_work
     active_run_ids = {active["id"] for item in store.list() if (active := current(item))
-                      and active["status"] in {"queued", "running"}}
+                      and active["status"] in {"queued", "running", "awaiting_dox_review"}}
     cleanup_package_work(active_run_ids)
     print(f"as400: project {project_id}, run {run_id}", file=sys.stderr, flush=True)
     dispatch(store, project_id, run_id)
@@ -139,7 +144,7 @@ def start_remote(store, args, actor):
     from .stage import stage
 
     DATA.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="as400-remote-source-", dir=DATA) as folder:
+    with staging(DATA) as (folder, args.bind_remote):
         args.source = Path(folder) / source_name
         stage(settings["host"], settings["user"], settings["port"], settings["remote"],
               args.source, settings["identity"], settings["known_hosts"])

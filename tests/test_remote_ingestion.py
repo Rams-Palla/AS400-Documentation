@@ -62,12 +62,12 @@ def test_start_remote_stages_folder_then_invokes_normal_pipeline(monkeypatch):
 
     class StagingContext:
         def __enter__(self):
-            return "C:/safe/staging"
+            return "C:/safe/staging", lambda _: None
 
         def __exit__(self, *_args):
             return False
 
-    monkeypatch.setattr(cli, "TemporaryDirectory", lambda **_kwargs: StagingContext())
+    monkeypatch.setattr(cli, "staging", lambda _data: StagingContext())
 
     def fake_stage(host, user, port, remote, destination, identity, known_hosts):
         staged.update(host=host, user=user, port=port, remote=remote, destination=destination,

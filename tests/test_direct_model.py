@@ -217,7 +217,7 @@ def test_evidence_phase_uses_no_model_calls(model_wire, monkeypatch, tmp_path, c
     with ZipFile(archive, "w") as z:
         z.writestr("DEMO/INQUIRY.RPGLE", "**free\nif account = *blanks;\n return;\nendif;")
     assert cli.main(["run", str(archive)]) == 0
-    state = json.loads(capsys.readouterr().out)
+    state = approve_source(capsys)
     assert state["status"] == "awaiting_review"
     before = list(model_wire)
     assert cli.main(["rerun", state["project"], "--phase", "evidence"]) == 0
@@ -229,18 +229,18 @@ def test_evidence_phase_uses_no_model_calls(model_wire, monkeypatch, tmp_path, c
 def test_interactive_review_revises_only_selected_section_and_publishes(model_wire, monkeypatch, tmp_path, capsys):
     store = LocalStore(tmp_path / "store")
     monkeypatch.setattr(cli, "get_store", lambda: store)
-    choices = iter(["reject", "Clarify the rule outcome.", "revise rules", "Clarify the rule outcome.",
-                    "approve", "proceed"])
+    choices = iter(["approve", "reject", "Clarify the rule outcome.", "revise rules", "Clarify the rule outcome.",
+                    "approve", "approve", "proceed"])
     monkeypatch.setattr("builtins.input", lambda _: next(choices))
     source = tmp_path / "input.zip"
     with ZipFile(source, "w") as archive:
         archive.writestr("DEMO/INQUIRY.RPGLE", "**free\nif account = *blanks;\n  return;\nendif;\n")
     assert cli.main(["run", str(source), "--interactive"]) == 0
-    result = json.loads(capsys.readouterr().out)
+    result = json.loads("{" + capsys.readouterr().out.split("{", 1)[1])
     assert (result["status"], result["revision"]) == ("published", 2)
     assert {"record_rejection", "rerun", "approve", "publish"} <= {entry["action"] for entry in result["history"]}
     original_run = workflow.current(store.get(result["project"]))
-    drafts = [row for row in original_run["versions"] if row["phase"] == "assembly"]
+    drafts = [row for row in original_run["versions"] if row["phase"] == "assembly" and row.get("bundle")]
     before, after = [json.loads(ZipFile(io.BytesIO(store.read(row["bundle"]))).read("documentation.json")) for row in drafts]
     first = {section["id"]: section["claims"] for section in before["sections"]}
     second = {section["id"]: section["claims"] for section in after["sections"]}
@@ -354,9 +354,14 @@ def test_author_documentation_splits_a_timed_out_batch(model_wire, monkeypatch):
 def test_direct_model_source_zip_to_published_release(model_wire, tmp_path, monkeypatch, capsys):
     store = LocalStore(tmp_path / "store")
     monkeypatch.setattr(cli, "get_store", lambda: store)
-    source = Path(__file__).resolve().parents[1] / "sourcefiles.zip"
+    source = tmp_path / "sourcefiles.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("DEMO/INQUIRY.RPGLE", "**free\nif account = *blanks;\n return;\nendif;")
+        archive.writestr("DEMO/START.CLLE", "PGM\nCALL PGM(MAIN)\nENDPGM\n")
+        archive.writestr("DEMO/MAIN.RPGLE", "**free\ndcl-f ITEMS;\nif qty < 0; return; endif;\n")
+        archive.writestr("DEMO/ITEMS.PF", "A          R ITEMREC\nA            QTY 5P 0\n")
     assert cli.main(["run", str(source), "--name", "Direct model fixture"]) == 0
-    first = json.loads(capsys.readouterr().out)
+    first = approve_source(capsys)
     assert first["status"] == "awaiting_review"
     assert first["agent_runtime"] == "direct"
     project = first["project"]
@@ -368,7 +373,7 @@ def test_direct_model_source_zip_to_published_release(model_wire, tmp_path, monk
     phase, policy = rework.recommend("Check discovery inventory.", ["discovery", "analysis", "documentation"])
     assert phase == "discovery" and policy["engine"] == "Local rules" and len(model_wire) == before
     assert cli.main(["rerun", project, "--automatic", "--comment", "Please take another look at what we received."]) == 0
-    second = json.loads(capsys.readouterr().out)
+    second = approve_source(capsys)
     assert second["revision"] == 2 and second["status"] == "awaiting_review"
     assert any(entry.get("engine", "").startswith("A3 via ") for entry in second["history"])
     assert cli.main(["approve", project, "--revision", "2"]) == 0
@@ -382,6 +387,12 @@ def test_direct_model_source_zip_to_published_release(model_wire, tmp_path, monk
         doc = json.loads(archive.read("documentation.json"))
     assert doc["source_sha256"] == digest(source.read_bytes())
     assert len(doc["sections"]) == 15
+    coverage = doc["quality"]["repository_completeness"]
+    assert coverage["status"] == "PARTIAL"
+    for agent in ("A1", "A2"):
+        stats = coverage["evidence_processing"][agent]
+        assert stats["spans_expected"] == stats["spans_submitted"] > 0
+        assert stats["complete"] and not stats["spans_failed"]
     roles = doc["quality"]["model_execution"]["roles"]
     assert set(roles) == {"A1", "A2", "A3"}
     assert all(row["requests"] + row["cache_hits"] > 0 for row in roles.values())
@@ -400,7 +411,7 @@ def test_ai_first_publishes_dependency_absent_from_regex_hints(model_wire, tmp_p
         archive.writestr("DEMO/TARGET.RPGLE", "**free\nreturn;\n")
     source.write_bytes(buffer.getvalue())
     assert cli.main(["run", str(source), "--name", "Original source fixture"]) == 0
-    draft = json.loads(capsys.readouterr().out)
+    draft = approve_source(capsys)
     assert draft["analysis_input"] == "source-v1"
     assert cli.main(["approve", draft["project"], "--revision", "1"]) == 0
     capsys.readouterr()
@@ -423,3 +434,10 @@ def test_ai_first_publishes_dependency_absent_from_regex_hints(model_wire, tmp_p
     assert edges["TARGET"]["category"] == "program target declaration"
     assert edges["TARGET"]["resolution"] == "runtime binding unverified"
     assert len(edges["TARGET"]["evidence"]) == 2
+
+
+def approve_source(capsys):
+    prepared = json.loads(capsys.readouterr().out)
+    assert prepared["status"] == "awaiting_dox_review", prepared.get("error")
+    assert cli.main(["approve", prepared["project"], "--revision", str(prepared["revision"])]) == 0
+    return json.loads(capsys.readouterr().out)
