@@ -12,7 +12,8 @@
   ],
   "tools": [
     "lookup_evidence",
-    "read_source"
+    "read_source",
+    "list_repository"
   ],
   "input": "AgentContext",
   "output": "AnalysisOutput",

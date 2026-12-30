@@ -25,25 +25,37 @@ def source_processing_report(agent, sources, result, execution_events):
     totals = {"files_total": 0, "files_eligible": 0, "files_processed": 0,
               "files_skipped": 0, "files_failed": 0, "spans_expected": 0,
               "spans_submitted": 0, "spans_missing": 0, "spans_skipped": 0,
+              "spans_failed": 0,
               "lines_in_evidence_spans": 0}
     for path in sources.index():
         row = sources.paths[path]
         spans = sources.spans(path)
         expected = {span["id"] for span in spans}
         skipped = agent == "A1" and row["kind"] in DDS
-        submitted_refs = {}
         file_events = events_by_path.get(path, [])
-        for _, ref in file_events:
-            submitted_refs[ref["id"]] = ref
-        submitted = expected & submitted_refs.keys()
-        missing = expected - submitted
-        failures = [event for event, ref in file_events if event.get("status") in {"failed", "unresolved"}]
-
+        outcomes = defaultdict(list)
+        references = {}
+        for event, ref in file_events:
+            references[ref["id"]] = ref
+            outcomes[ref["id"]].append(event.get("status"))
+        success_statuses = {"completed", "response_cache_hit"}
+        span_status = {}
+        for evidence_id in expected:
+            attempts = outcomes.get(evidence_id, [])
+            span_status[evidence_id] = ("SKIPPED_BY_ROLE" if skipped else
+                                        "PROCESSED_FROM_CACHE" if "response_cache_hit" in attempts else
+                                        "PROCESSED" if any(status in success_statuses for status in attempts) else
+                                        "FAILED" if any(status in {"failed", "unresolved"} for status in attempts) else
+                                        "MISSING")
+        submitted = {key for key, status in span_status.items() if status in {"PROCESSED", "PROCESSED_FROM_CACHE"}}
+        missing = {key for key, status in span_status.items() if status == "MISSING"}
+        failed_spans = {key for key, status in span_status.items() if status == "FAILED"}
+        submitted_refs = {key: references[key] for key in submitted}
         if skipped:
             status, reason = "skipped_by_role", "A1 focuses executable and operational behavior; A2 owns data declarations."
         elif not spans:
             status, reason = "no_extractable_evidence_spans", "The decoded member contains no eligible evidence spans."
-        elif failures or missing:
+        elif failed_spans or missing:
             status, reason = "incomplete", "One or more expected source evidence spans lack a completed batch."
         else:
             cache_only = file_events and all(event.get("status") == "response_cache_hit" for event, _ in file_events)
@@ -58,6 +70,8 @@ def source_processing_report(agent, sources, result, execution_events):
         entry = {"path": path, "kind": row["kind"], "line_count": row["line_count"],
                  "evidence_spans_expected": len(expected), "evidence_spans_submitted": len(submitted),
                  "evidence_spans_missing": len(missing), "lines_in_submitted_spans": len(lines),
+                 "evidence_span_status": [{"evidence_id": key, "status": span_status[key]}
+                                          for key in sorted(expected)],
                  "batches": sorted({event.get("batch") for event, _ in file_events if event.get("batch") is not None}),
                  "submitted_ranges": ranges, "cited_evidence_spans": len(cited[path]),
                  "finding_references": claim_count[path], "status": status}
@@ -71,6 +85,7 @@ def source_processing_report(agent, sources, result, execution_events):
             totals["spans_expected"] += len(expected)
             totals["spans_submitted"] += len(submitted)
             totals["spans_missing"] += len(missing)
+            totals["spans_failed"] += len(failed_spans)
         totals["lines_in_evidence_spans"] += len(lines)
         if skipped or not spans:
             totals["files_skipped"] += 1
@@ -82,6 +97,6 @@ def source_processing_report(agent, sources, result, execution_events):
                 totals["files_processed"] += 1
     totals["file_processing_percent"] = round(100 * totals["files_processed"] / totals["files_eligible"], 1) if totals["files_eligible"] else 0
     totals["span_submission_percent"] = round(100 * totals["spans_submitted"] / totals["spans_expected"], 1) if totals["spans_expected"] else 100
-    totals["complete"] = totals["files_failed"] == 0 and totals["spans_missing"] == 0
+    totals["complete"] = totals["files_failed"] == 0 and totals["spans_missing"] == 0 and totals["spans_failed"] == 0
     totals["measure"] = "Submitted decoded evidence spans; blank lines and non-evidence text are not counted as model input."
     return {"agent": agent, "summary": totals, "files": files}

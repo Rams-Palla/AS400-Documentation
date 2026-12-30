@@ -44,6 +44,18 @@ def staged_files(root):
             yield path.relative_to(root).as_posix(), content
 
 
+def staged_directories(root):
+    """Record explicit and empty directories so the repository manifest can account for them."""
+    root = Path(root)
+    for directory, subdirs, _ in os.walk(root, followlinks=False):
+        subdirs.sort()
+        for name in subdirs:
+            path = Path(directory) / name
+            if not regular(path.lstat()) or not stat.S_ISDIR(path.lstat().st_mode):
+                raise ValueError("Mapped sources cannot contain symbolic links or reparse points.")
+            yield path.relative_to(root).as_posix()
+
+
 def snapshot(source):
     source = Path(source).expanduser().absolute()
     info = source.lstat()
@@ -56,6 +68,10 @@ def snapshot(source):
                 archive.writestr(ZipInfo(relative), content, compress_type=ZIP_DEFLATED)
                 if memory.tell() > MAX_ARCHIVE:
                     raise ValueError("Mapped source exceeds the snapshot size limit.")
+            for relative in staged_directories(source):
+                info = ZipInfo(relative.rstrip("/") + "/")
+                info.external_attr = (stat.S_IFDIR | 0o755) << 16
+                archive.writestr(info, b"")
         data, origin = memory.getvalue(), "mapped folder"
     elif stat.S_ISREG(info.st_mode) and source.suffix.lower() == ".zip":
         with source.open("rb") as stream:

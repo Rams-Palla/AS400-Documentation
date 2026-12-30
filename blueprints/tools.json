@@ -1,4 +1,5 @@
 {
   "lookup_evidence": {"read_only": true, "parameters": {"evidence_id": "ID from the current invocation"}, "returns": "Bounded evidence record or a missing indicator"},
-  "read_source": {"read_only": true, "parameters": {"member": "Relative export path or unique member name", "line": "One-based line number"}, "returns": "Bounded original source span with stable ID and member hash, or availability status"}
+  "read_source": {"read_only": true, "parameters": {"member": "Relative export path or unique member name", "line": "One-based line number"}, "returns": "Bounded original source span with stable ID and member hash, or availability status"},
+  "list_repository": {"read_only": true, "parameters": {"offset": "Zero-based page offset", "limit": "Page size, capped at 200", "source_type": "Optional exact source type filter"}, "returns": "Paged complete repository file inventory with classification and ownership disposition"}
 }

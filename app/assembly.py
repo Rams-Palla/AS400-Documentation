@@ -328,6 +328,11 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
             "sections": sections, "inventory": list(files.values()), "edges": edges,
             "traceability": traces, "quality": summary, "review_issues": issues, "gaps": gaps,
             "features": features, "feature_associations": associations, "record_layouts": layouts, "provenance": provenance}
+    repository_manifest = (analysis or {}).get("repository_manifest") or discovery.get("repository_manifest")
+    if repository_manifest:
+        doc["repository_manifest"] = repository_manifest
+    if discovery.get("dependency_graph"):
+        doc["dependency_graph"] = discovery["dependency_graph"]
     from .calculations import calculation_sites, published_notes
     if original is not None:
         doc["calculation_sites"] = redact_record([
@@ -793,6 +798,10 @@ def package(doc, snapshot=None, *, prepare_only=False, approved_dox=None):
         if "source_coverage_ledger" in doc:
             assets["source-coverage-ledger.json"] = encode(doc["source_coverage_ledger"])
             assets["member-coverage-ledger.json"] = encode(doc["member_coverage"])
+        if doc.get("repository_manifest"):
+            assets["repository-manifest.json"] = encode(doc["repository_manifest"])
+        if doc.get("dependency_graph"):
+            assets["dependency-graph.json"] = encode(doc["dependency_graph"])
         assets["data-structure-catalog.json"] = encode(doc["data_structure_catalog"])
         assets["interface-catalog.json"] = encode(doc["interface_catalog"])
         assets["field-lineage.json"] = encode(doc["field_lineage"])

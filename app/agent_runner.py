@@ -121,6 +121,29 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads, t
 
     tools = [tool(lookup_evidence)] if "lookup_evidence" in profile["tools"] and "lookup_evidence" in tool_registry else []
     if (sources is not None and role in {"A1", "A2"}
+            and "list_repository" in profile["tools"] and "list_repository" in tool_registry):
+        inventory = [row for row in getattr(sources, "repository_manifest", {}).get("inventory", [])
+                     if row.get("entry_type") == "file"]
+
+        def list_repository(offset: int = 0, limit: int = 100, source_type: str = "") -> str:
+            """Page through the complete source inventory and its deterministic ownership dispositions."""
+            offset = max(0, offset)
+            limit = min(200, max(1, limit))
+            rows = [row for row in inventory if not source_type or
+                    row.get("source_type", "").casefold() == source_type.casefold()]
+            selected = rows[offset:offset + limit]
+            next_offset = offset + len(selected) if offset + len(selected) < len(rows) else None
+            tool_calls.append({"tool": "list_repository", "offset": offset, "limit": limit,
+                               "source_type": source_type[:80], "returned": len(selected),
+                               "total": len(rows), "next_offset": next_offset})
+            return json.dumps({"total": len(rows), "offset": offset, "next_offset": next_offset,
+                               "entries": [{key: row.get(key) for key in
+                                            ("path", "source_type", "bytes", "sha256", "disposition",
+                                             "analysis_eligible", "primary_agent", "cross_agent_access")}
+                                           for row in selected]}, ensure_ascii=False)
+
+        tools.append(tool(list_repository))
+    if (sources is not None and role in {"A1", "A2"}
             and "read_source" in profile["tools"] and "read_source" in tool_registry):
         reads = 0
 

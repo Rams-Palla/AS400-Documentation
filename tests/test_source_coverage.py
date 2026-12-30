@@ -52,3 +52,32 @@ def test_a2_ledger_records_each_submitted_file_and_batch():
     assert report["files"][0]["batches"] == ["1"]
     assert report["files"][0]["status"] == "processed"
     assert report["files"][1]["status"] == "incomplete"
+
+
+def test_failed_batch_is_not_counted_as_processed_span():
+    event = {"batch": "1", "status": "failed", "input": {"evidence_refs": [
+        {"id": "A.RPGLE:1", "path": "A.RPGLE", "start": 1, "end": 8}]}}
+
+    report = source_processing_report("A2", Sources(), {"claims": [], "dependencies": []}, [event])
+
+    assert report["summary"]["spans_submitted"] == 0
+    assert report["summary"]["spans_failed"] == 1
+    assert report["summary"]["complete"] is False
+    assert report["files"][0]["evidence_span_status"] == [
+        {"evidence_id": "A.RPGLE:1", "status": "FAILED"}]
+
+
+def test_successful_retry_completes_a_span_after_a_failed_attempt():
+    failed = {"batch": "1", "status": "failed", "input": {"evidence_refs": [
+        {"id": "A.RPGLE:1", "path": "A.RPGLE", "start": 1, "end": 8}]}}
+    completed = {"batch": "1a", "status": "completed", "input": {"evidence_refs": [
+        {"id": "A.RPGLE:1", "path": "A.RPGLE", "start": 1, "end": 8}]}}
+    data_file = {"batch": "2", "status": "completed", "input": {"evidence_refs": [
+        {"id": "B.PF:1", "path": "B.PF", "start": 1, "end": 4}]}}
+
+    report = source_processing_report("A2", Sources(), {"claims": [], "dependencies": []},
+                                      [failed, completed, data_file])
+
+    assert report["summary"]["spans_submitted"] == 2
+    assert report["summary"]["spans_failed"] == 0
+    assert report["summary"]["complete"] is True

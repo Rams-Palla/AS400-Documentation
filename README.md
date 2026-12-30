@@ -4,7 +4,7 @@ The CLI snapshots an approved IBM i source export and generates a searchable Dox
 
 ## Current local review draft
 
-[Open the published AS400Documentation revision 2 on port 8030](http://127.0.0.1:8030/). This direct-mode release was generated from the VM folder `/home/azureuser/AS400-Documentation/sourcefiles`, fetched over verified OpenSSH/SFTP, with A1/A2/A3 on Azure OpenAI `gpt-5-mini`.
+[Open the published AS400Documentation revision 2 on port 8030](http://127.0.0.1:8030/). This direct-mode release was generated from the VM folder `/home/azureuser/AS400-Documentation/sourcefiles`, streamed by remote `tar` over verified OpenSSH, with A1/A2/A3 on Azure OpenAI `gpt-5-mini`.
 
 To reopen the saved draft when the viewer is stopped, run:
 
@@ -22,14 +22,18 @@ Run `18da10777f49467fad1acb7a3b60f42d` contains 134 source files. Discovery, A1/
 
 The pipeline now keeps project-scoped, compressed decoded source-member caches and exact-input A1/A2/A3 phase checkpoints in the artifact store. Cache identities include source and implementation fingerprints, evidence policy, model deployment and prompt/template inputs; cache hits are visible in phase metrics. Source cache entries contain source text and have the same project-scoped access boundary as the original export. Per-run Doxygen workspaces are retained at `.runtime/package-work/run-<run-id>-revision-<revision>` and include the `.dox` inputs and renderer outputs. Starting a subsequent CLI run removes retained workspaces for runs that are no longer active. [Checkpoint and cache design](docs/architecture.md)
 
-For each A1/A2 source batch, the analysis output includes a per-agent file ledger with every discovered evidence member, file status, submitted line ranges and batch identifiers; A2's ledger is in its `A2-data.json` artifact. The read-only execution trace joins these records to phase artifact references without storing prompts or private reasoning. A3 reads reusable section-specific instructions and acceptance criteria from `blueprints/agents/A3/section-prompts.json`. Doxygen consumes one `doxygen-input/documentation.dox` file containing the complete page set. The generated `doxygen-page-map.json` maps every documentation page back to that file.
+Discovery persists `repository-manifest.json` and `dependency-graph.json` with file and inferred-directory inventory, content hashes, classifications, explicit ownership/exclusion dispositions, evidence-span IDs, and source-backed dependency locations. A1 and A2 can page through the complete inventory with the read-only `list_repository` tool and retrieve supporting source through `read_source`. For each A1/A2 source batch, the analysis output includes a per-agent file ledger with evidence-span outcomes, submitted line ranges and batch identifiers; failed spans do not count as processed, while a successful split/retry does. The read-only execution trace joins these records to phase artifact references without storing prompts or private reasoning. A deterministic pre-A3 report separates inventory, evidence submission, citation-based file coverage, dependency resolution and structural output validation; `PARTIAL` and `INCOMPLETE` remain explicit and are passed into A3 rather than represented as semantic certification. The final bundle includes the manifest and dependency graph alongside the coverage ledgers. A3 reads reusable section-specific instructions and acceptance criteria from `blueprints/agents/A3/section-prompts.json`. Doxygen consumes one `doxygen-input/documentation.dox` file containing the complete page set. The generated `doxygen-page-map.json` maps every documentation page back to that file. See [repository completeness and limits](docs/repository-completeness.md).
 
 Inspect a saved run's execution metadata with `trace`. Compare candidate and reference bundles only when their embedded source hashes match using `compare-docs`; its report measures coverage overlap and does not certify semantic correctness.
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.cli trace $project
 .\.venv\Scripts\python.exe -m app.cli compare-docs candidate.zip reference.zip --output comparison.json
+.\.venv\Scripts\python.exe -m app.cli agent-run $project --agent A1 --reason 'Recheck program analysis after a parser fix.'
+.\.venv\Scripts\python.exe -m app.cli agent-run $project --agent A3 --reason 'Review documentation synthesis against the saved A1/A2 outputs.'
 ```
+
+`agent-run` writes a separate, traceable result and does not advance or replace the main workflow artifacts. A3 requires the current run's completed, structurally valid A1/A2 outputs.
 
 ## Local POC
 
@@ -50,7 +54,7 @@ $viewerPort = 8030
 
 ### Ingest a source folder from a remote VM
 
-The CLI fetches a configured remote folder through an OpenSSH connection: it runs remote `tar` over SSH and streams the archive to the operator machine, then validates and snapshots the extracted files before starting the normal pipeline. Set `SOURCE_SSH_HOST`, `SOURCE_SSH_PORT`, `SOURCE_SSH_USER`, `SOURCE_SSH_REMOTE_PATH`, `SOURCE_SSH_IDENTITY_FILE`, and `SOURCE_SSH_KNOWN_HOSTS` in ignored `config/.env` (see `config/.env.example`). Existing `SOURCE_SFTP_*` names remain accepted for compatibility. The identity and known-hosts files must be available to the machine running the CLI. The remote host key must be independently verified and present in the known-hosts file; password authentication is not supported. The remote Linux VM must have `tar` installed.
+The CLI fetches a configured remote folder through an OpenSSH connection: it runs remote `tar` over SSH and streams the archive to the operator machine, then validates and snapshots the extracted files before starting the normal pipeline. Set `SOURCE_SSH_HOST`, `SOURCE_SSH_PORT`, `SOURCE_SSH_USER`, `SOURCE_SSH_REMOTE_PATH`, `SOURCE_SSH_IDENTITY_FILE`, and `SOURCE_SSH_KNOWN_HOSTS` in ignored `config/.env` (see `config/.env.example`). Existing `SOURCE_SFTP_*` names remain accepted for compatibility. On the application machine, install the system OpenSSH client, make the private identity and independently verified `known_hosts` file readable, and allow outbound TCP to the VM SSH port. On the remote Linux VM, enable the SSH server, install `tar`, and grant the account read/traverse permission on the approved source directory. Strict host-key checking stays enabled; password authentication is not used. Local staging storage must be writable and large enough for extraction and the immutable project snapshot. `python -m app.cli stage --help` shows the standalone staging preflight interface; the staging operation fails early when the client, identity, known-hosts file, path or port is unavailable.
 
 For the `brandnew-AS400` VM, the supplied connection uses port `443`, account `azureuser`, and remote folder `/home/azureuser/AS400-Documentation/sourcefiles`. Use the public VM address when running from this workstation, and set the identity path to `C:/AS400/brandnew-AS400_key.pem`. After adding a verified known-hosts file path, run:
 

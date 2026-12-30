@@ -1660,6 +1660,8 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
         from .source_coverage import source_processing_report
         result["metrics"]["source_processing"] = source_processing_report(
             agent_id, sources, result, totals.get("execution_events", []))
+    from .agent_validation import validate_agent_output
+    result["metrics"]["validation"] = validate_agent_output(agent_id, result, discovery, sources)
     if agent_id == "A3" and section is None and application_scope and sources is not None and AGENT_RUNTIME == "direct":
         canonical = refine_operations(discovery, result, feedback, cache, sources, application_scope, prior,
                                       require_operations=False)

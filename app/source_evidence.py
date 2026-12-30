@@ -9,7 +9,7 @@ from .manual import redact_lines
 from .store import digest
 
 SOURCE_KINDS = PROGRAMS | DDS | {"Db2 SQL", "Copybook", "Binder", "Operational notes",
-                                 "Operational script", "Text", "Other"}
+                                 "Operational script", "Interface sample", "Data fixture", "Text", "Other"}
 EVIDENCE_ID = re.compile(r"S([a-f0-9]{32})-(\d{1,8})")
 SPAN_BYTES = 1600
 
@@ -132,6 +132,7 @@ class SourceEvidence:
         self.policy_signature = self.current_policy_signature()
         self.files = unpack(archive)
         self.metadata = manifest(self.files)
+        self.repository_manifest = discovery.get("repository_manifest", {})
         self.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
         self.members = defaultdict(list)
         self.ids = {}
@@ -153,6 +154,7 @@ class SourceEvidence:
         instance.policy_signature = policy_signature
         instance.files = {}
         instance.metadata = {}
+        instance.repository_manifest = discovery.get("repository_manifest", {})
         instance.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
         if set(instance.paths) != set(cached_lines):
             raise ValueError("Cached source member set does not match the discovery inventory.")

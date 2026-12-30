@@ -236,9 +236,9 @@ def _execute(store, task, agent=None):
     discovery = None
     sources = None
     source_cache_metrics = None
-    if phase in {"documentation", "evidence", "assembly"} or phase == "analysis" and agent:
+    if phase in {"documentation", "evidence", "assembly", "analysis"}:
         discovery = get_input(store, run, "discovery")
-        if run.get("analysis_input") == "source-v1":
+        if run.get("analysis_input") == "source-v1" and (phase != "analysis" or agent):
             from .source_cache import load_source_evidence
             sources, source_cache_metrics = load_source_evidence(store, task["project_id"], run["source"], discovery)
     input_refs = {name: item["key"] for name, item in run.get("artifacts", {}).items()}
@@ -259,9 +259,17 @@ def _execute(store, task, agent=None):
         result = {"source": run["source"], "validated_files": len(contents)}
     elif phase == "discovery":
         from .source_cache import ensure_source_cache, load_discovery
+        from .repository_manifest import build_manifest, dependency_graph
         result, archive, discovery_cache = load_discovery(store, task["project_id"], run["source"])
         source_cache = ensure_source_cache(store, task["project_id"], run["source"], result, archive)
-        runtime = {"discovery_checkpoint": discovery_cache, "source_file_cache": source_cache}
+        result["repository_manifest"] = build_manifest(result, archive)
+        result["dependency_graph"] = dependency_graph(result)
+        manifest_key = base + "/repository-manifest.json"
+        graph_key = base + "/dependency-graph.json"
+        store.put(manifest_key, encode(result["repository_manifest"]))
+        store.put(graph_key, encode(result["dependency_graph"]))
+        runtime = {"discovery_checkpoint": discovery_cache, "source_file_cache": source_cache,
+                   "repository_manifest_ref": manifest_key, "dependency_graph_ref": graph_key}
         record("discovery.files", len(result["inventory"]))
     elif phase == "analysis" and agent:
         checkpoint_key = phase_checkpoint_key(project, run, task, agent, discovery, sources, feedback)
@@ -273,13 +281,31 @@ def _execute(store, task, agent=None):
     elif phase == "analysis":
         result = {name: read_json(store, base + f"/{name}-data.json")
                   for name in ("A1", "A2")}
-        runtime = {name: result[name]["metrics"] for name in result}
+        from .repository_manifest import with_processing
+        result["repository_manifest"] = with_processing(discovery.get("repository_manifest", {}), result)
+        result["dependency_graph"] = discovery.get("dependency_graph", {})
+        manifest_key = base + "/repository-manifest.json"
+        store.put(manifest_key, encode(result["repository_manifest"]))
+        from .agent_validation import completeness_gate
+        result["completeness_gate"] = completeness_gate(discovery, result,
+                                                          result["repository_manifest"])
+        runtime = {name: result[name]["metrics"] for name in ("A1", "A2")}
+        runtime["completeness_gate"] = result["completeness_gate"]
+        runtime["repository_manifest_ref"] = manifest_key
     elif phase in {"documentation", "evidence"}:
         if phase == "documentation":
             prior = get_input(store, run, "analysis")
+            gate = prior.get("completeness_gate")
+            if gate and gate.get("status") == "BLOCKED":
+                raise Conflict("Pre-A3 completeness gate is BLOCKED: " + "; ".join(gate.get("blockers", [])))
             selected = run.get("documentation_rework")
             preceding = read_json(store, selected["key"]) if selected else None
-            inputs = [prior["A1"], prior["A2"]]
+            limitation = []
+            if gate and gate.get("status") != "COMPLETE":
+                limitation = ["Pre-A3 completeness status: " + gate["status"] +
+                              ". Review the persisted completeness report; structural checks do not certify semantic completeness."]
+            inputs = [{**prior[role], "gaps": list(dict.fromkeys([*prior[role].get("gaps", []), *limitation]))}
+                      for role in ("A1", "A2")]
             if sources is not None and selected and selected["section"] in {"overview", "architecture"}:
                 inputs.insert(0, {"claims": [row for row in preceding["claims"] if row["section"] != selected["section"]
                                               and row.get("origin") != "dependency index"], "gaps": []})
@@ -311,6 +337,11 @@ def _execute(store, task, agent=None):
                                       section=selected_section, application_scope=project["name"]))
                 if source_cache_metrics:
                     result["metrics"]["source_file_cache"] = source_cache_metrics
+            from .agent_validation import validate_agent_output
+            validation = validate_agent_output("A3", result, discovery, sources)
+            result.setdefault("metrics", {})["validation"] = validation
+            if validation["status"] == "FAILED":
+                raise Conflict("A3 output failed deterministic source-reference validation.")
             if selected and not (material or calculations or operations or narratives):
                 fresh_claims = result["claims"]
                 ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}
@@ -372,6 +403,8 @@ def _execute(store, task, agent=None):
                 provenance["historical_citation_recovery"] = recovery
             result = assemble(project, discovery, author, evidence, sources, snapshot, provenance=provenance, analysis=analysis,
                               previous=previous)
+            if analysis.get("completeness_gate"):
+                result["quality"]["repository_completeness"] = analysis["completeness_gate"]
             result["quality"]["evidence_validation"] = run["artifacts"]["evidence"]["runtime"]
             result["quality"]["validation_profile"] = run.get("validation_profile", "existing")
             if run_agent_runtime(run) == "direct":
@@ -455,9 +488,104 @@ def execution_trace(store, project, run_id=None):
                 activities.extend(records)
         phases.append({"phase": phase, "revision": history["revision"],
                        "attempt": history["attempt"], "activities": activities})
+    agent_reruns = []
+    for item in run.get("agent_reruns", []):
+        value = dict(item)
+        if value.get("artifact_ref") and store.exists(value["artifact_ref"]):
+            artifact = read_json(store, value["artifact_ref"])
+            value["validation"] = artifact.get("metrics", {}).get("validation")
+            value["metrics"] = {key: artifact.get("metrics", {}).get(key) for key in
+                                 ("requests", "input_tokens", "output_tokens", "cache_hits", "duration_ms",
+                                  "completed_invocation_attempts", "failed_invocations", "split_batches",
+                                  "validation_retries", "tool_invocations")
+                                 if key in artifact.get("metrics", {})}
+        agent_reruns.append(value)
     return {"schema": "execution-trace/v1", "project_id": project["id"], "run_id": run["id"],
             "source_sha256": run["source"]["sha256"], "phases": phases,
+            "independent_agent_runs": agent_reruns,
             "privacy": "Structured execution metadata and evidence references only; no prompts, source text, or private reasoning."}
+
+
+def run_agent_independently(store, project_id, agent, reason, actor):
+    """Run one registered agent against a completed discovery snapshot without advancing workflow state."""
+    if agent not in {"A1", "A2", "A3"}:
+        raise Conflict("Select one of the existing agents: A1, A2, or A3.")
+    if not reason.strip():
+        raise Conflict("Provide a reason for the independent agent run.")
+    project = store.get(project_id)
+    run = current(project)
+    if not run or not run.get("artifacts", {}).get("discovery"):
+        raise Conflict("Independent agent execution requires a completed discovery artifact.")
+    if run["status"] in {"running", "queued", "dispatch_failed"}:
+        raise Conflict("Wait for the active workflow phase before starting an independent agent run.")
+    check_run_runtime(run)
+    discovery = get_input(store, run, "discovery")
+    prior = []
+    if agent == "A3":
+        analysis_artifact = run.get("artifacts", {}).get("analysis")
+        if not analysis_artifact:
+            raise Conflict("A3 requires completed A1 and A2 outputs from this source revision.")
+        analysis = read_json(store, analysis_artifact["key"])
+        if analysis.get("completeness_gate", {}).get("status") == "BLOCKED":
+            raise Conflict("A3 cannot run because the persisted pre-A3 completeness gate is BLOCKED.")
+        prior = [analysis.get("A1", {}), analysis.get("A2", {})]
+        if any(item.get("metrics", {}).get("validation", {}).get("status") != "PASSED" for item in prior):
+            raise Conflict("A3 requires A1 and A2 outputs with persisted passing structural validation.")
+        gate_status = analysis.get("completeness_gate", {}).get("status")
+        if gate_status and gate_status != "COMPLETE":
+            notice = f"Pre-A3 completeness status: {gate_status}. Structural checks do not certify semantic completeness."
+            prior = [{**item, "gaps": list(dict.fromkeys([*item.get("gaps", []), notice]))} for item in prior]
+    sources = None
+    cache_metrics = None
+    if run.get("analysis_input") == "source-v1":
+        from .source_cache import load_source_evidence
+        sources, cache_metrics = load_source_evidence(store, project_id, run["source"], discovery)
+    execution_id = uuid4().hex
+    base = f'{project_id}/{run["id"]}/agent-reruns/{execution_id}'
+    started = timestamp()
+    record = {"id": execution_id, "agent": agent, "status": "RUNNING", "reason": reason.strip(),
+              "actor": actor, "started": started, "source_sha256": run["source"]["sha256"],
+              "input_refs": {"discovery": run["artifacts"]["discovery"]["key"]}}
+    if agent == "A3":
+        record["input_refs"]["analysis"] = run["artifacts"]["analysis"]["key"]
+    store.put(base + "/started.json", encode(record))
+    def register(p):
+        target = by_run(p, run["id"])
+        target.setdefault("agent_reruns", []).append({**record, "artifact_ref": None})
+    store.edit(project_id, register)
+    try:
+        result = run_agent(agent, discovery, prior, reason, (store, f'{project_id}/analysis-cache'), sources,
+                           application_scope=project["name"] if agent == "A3" else None)
+        if cache_metrics:
+            result.setdefault("metrics", {})["source_file_cache"] = cache_metrics
+        validation = result.get("metrics", {}).get("validation", {})
+        if validation.get("status") == "FAILED":
+            raise Conflict(f"{agent} output failed deterministic source-reference validation.")
+        artifact_ref = base + f"/{agent}-data.json"
+        store.put(artifact_ref, encode(result))
+        status, error = "SUCCEEDED", None
+    except Exception as exc:
+        artifact_ref = base + "/failure.json"
+        error = error_code(exc)
+        store.put(artifact_ref, encode({"agent": agent, "error": error}))
+        status = "FAILED"
+        result = None
+    completed = timestamp()
+    final = {**record, "status": status, "completed": completed, "duration_ms": round(
+        (datetime.fromisoformat(completed) - datetime.fromisoformat(started)).total_seconds() * 1000),
+        "artifact_ref": artifact_ref, "validation": (result or {}).get("metrics", {}).get("validation"),
+        "error": error}
+    store.put(base + "/result.json", encode(final))
+    def finish(p):
+        target = by_run(p, run["id"])
+        for index in range(len(target.get("agent_reruns", [])) - 1, -1, -1):
+            if target["agent_reruns"][index]["id"] == execution_id:
+                target["agent_reruns"][index] = final
+                break
+    store.edit(project_id, finish)
+    if result is None:
+        raise Conflict(f"Independent {agent} execution failed ({error['type']}). Review trace {execution_id}.")
+    return {"project_id": project_id, "run_id": run["id"], **final, "result": result}
 
 
 def commit(store, task, output=None, error=None):

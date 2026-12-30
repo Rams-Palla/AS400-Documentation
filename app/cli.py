@@ -350,6 +350,10 @@ def parser():
     remote.add_argument("--timeout", type=int, default=900)
     remote.add_argument("--interactive", action="store_true", help="Review and publish in one session")
     remote.add_argument("--port", type=int, help="Serve the draft at review and the final release after publication")
+    agent_run = commands.add_parser("agent-run", help="Run A1, A2, or A3 independently against a saved run")
+    agent_run.add_argument("project")
+    agent_run.add_argument("--agent", choices=("A1", "A2", "A3"), required=True)
+    agent_run.add_argument("--reason", required=True, help="Record why this isolated agent execution was requested")
     for name in ("list", "stage"):
         commands.add_parser(name)
     stage = commands.choices["stage"]
@@ -433,6 +437,12 @@ def main(argv=None):
             print(stage(args.host, args.user, args.port, args.remote, args.destination, args.identity, args.known_hosts))
             return 0
         store = get_store()
+        if args.command == "agent-run":
+            from .workflow import run_agent_independently
+            report = run_agent_independently(store, args.project, args.agent, args.reason, actor)
+            report.pop("result", None)
+            print(json.dumps(report, indent=2))
+            return 0
         if args.command == "list":
             print(json.dumps([{"project": p["id"], "name": p["name"],
                                "status": (current(p) or {}).get("status")} for p in store.list()], indent=2))
