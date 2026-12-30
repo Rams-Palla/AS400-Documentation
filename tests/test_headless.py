@@ -84,7 +84,7 @@ def test_published_maintenance_reference_keeps_source_round_trip_and_impact(tmp_
     assert cli.main(["run", str(source)]) == 0
     result = approve_source(capsys)
     project = result["project"]
-    assert cli.main(["approve", project, "--revision", "1"]) == 0
+    assert cli.main(["approve", project, "--accept-partial", "--revision", "1"]) == 0
     capsys.readouterr()
     assert cli.main(["publish", project]) == 0
     release = json.loads(capsys.readouterr().out)["releases"][0]
@@ -155,7 +155,7 @@ def test_cli_review_handoff_and_version_gated_publication(tmp_path, monkeypatch,
     assert approve_source(capsys)["revision"] == 2
     assert cli.main(["approve", project, "--revision", "1"]) == 1
     capsys.readouterr()
-    assert cli.main(["approve", project, "--revision", "2"]) == 0
+    assert cli.main(["approve", project, "--accept-partial", "--revision", "2"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "awaiting_publication"
     assert cli.main(["publish", project]) == 0
     released = json.loads(capsys.readouterr().out)
@@ -274,5 +274,5 @@ def test_source_lookup_is_archive_scoped_and_verifies_member_hashes(tmp_path):
 def approve_source(capsys):
     prepared = json.loads(capsys.readouterr().out)
     assert prepared["status"] == "awaiting_dox_review", prepared.get("error")
-    assert cli.main(["approve", prepared["project"], "--revision", str(prepared["revision"])]) == 0
+    assert cli.main(["approve", prepared["project"], "--accept-partial", "--revision", str(prepared["revision"])]) == 0
     return json.loads(capsys.readouterr().out)

@@ -1,7 +1,7 @@
 """Deterministic file and evidence-span processing ledgers for source analysis."""
 from collections import defaultdict
 
-from .discovery import DDS
+from .repository_manifest import assigned
 
 
 def source_processing_report(agent, sources, result, execution_events):
@@ -31,7 +31,7 @@ def source_processing_report(agent, sources, result, execution_events):
         row = sources.paths[path]
         spans = sources.spans(path)
         expected = {span["id"] for span in spans}
-        skipped = agent == "A1" and row["kind"] in DDS
+        skipped = not assigned(sources, path, agent)
         file_events = events_by_path.get(path, [])
         outcomes = defaultdict(list)
         references = {}
@@ -52,7 +52,7 @@ def source_processing_report(agent, sources, result, execution_events):
         failed_spans = {key for key, status in span_status.items() if status == "FAILED"}
         submitted_refs = {key: references[key] for key in submitted}
         if skipped:
-            status, reason = "skipped_by_role", "A1 focuses executable and operational behavior; A2 owns data declarations."
+            status, reason = "skipped_by_role", "No scheduled responsibility for this role. Cross-file retrieval remains available."
         elif not spans:
             status, reason = "no_extractable_evidence_spans", "The decoded member contains no eligible evidence spans."
         elif failed_spans or missing:

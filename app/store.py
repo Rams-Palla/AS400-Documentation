@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 from functools import lru_cache
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,8 +20,46 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def source_data(store, key):
-    return store.root / "blobs" / key if isinstance(store, LocalStore) else store.read(key)
+_active_download = ContextVar("source_download", default=None)
+
+
+@contextmanager
+def download_scope(store, run_id):
+    if not isinstance(store, AzureStore):
+        yield
+        return
+    from .staging_lifecycle import staging
+    with staging(DATA) as (folder, bind):
+        bind(run_id)
+        token = _active_download.set(folder)
+        try:
+            yield
+        finally:
+            _active_download.reset(token)
+
+
+def source_data(store, key, expected=None):
+    if isinstance(store, LocalStore):
+        return store.root / "blobs" / key
+    folder = _active_download.get()
+    if isinstance(store, AzureStore) and folder is not None:
+        from .config import MIN_FREE, MAX_ARCHIVE
+        target = folder / digest(key.encode())
+        if not target.exists():
+            hasher = hashlib.sha256()
+            with target.open("xb") as stream:
+                for chunk in store.blobs.download_blob(key, max_concurrency=1).chunks():
+                    if key.endswith(".zip") and "/sources/" in key and stream.tell() + len(chunk) > MAX_ARCHIVE:
+                        raise ValueError("Remote ZIP exceeds archive policy.")
+                    if shutil.disk_usage(folder).free < MIN_FREE + len(chunk):
+                        raise ValueError("Insufficient download disk space.")
+                    stream.write(chunk)
+                    hasher.update(chunk)
+            if hasher.hexdigest() != (expected or Path(key).stem):
+                target.unlink()
+                raise ValueError("Downloaded artifact checksum mismatch.")
+        return target
+    return store.read(key)
 
 
 def data_size(data):

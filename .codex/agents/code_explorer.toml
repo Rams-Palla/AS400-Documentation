@@ -1,0 +1,4 @@
+model = "gpt-6.2-sol"
+model_reasoning_effort = "low"
+sandbox_mode = "read-only"
+developer_instructions = "Search and trace AS/400 pipeline logic, schemas, and fixtures quickly without modifying files."

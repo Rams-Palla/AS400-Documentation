@@ -1,0 +1,4 @@
+model = "gpt-6.2-sol"
+model_reasoning_effort = "low"
+sandbox_mode = "workspace-write"
+developer_instructions = "Implement scoped pytest tests, evaluation scripts, and single-file edits cleanly and concisely."

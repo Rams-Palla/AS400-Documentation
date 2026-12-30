@@ -106,7 +106,7 @@ def test_publish_and_resume(tmp_path, monkeypatch, capsys, with_heading):
     assert calls.count("A1") == 1 and calls.count("A2") == 2
     pid = first["project"]
     for action in ("approve", "approve", "publish"):
-        assert cli.main([action, pid] + (["--revision", "1"] if action == "approve" else [])) == 0, capsys.readouterr().err
+        assert cli.main([action, pid] + (["--accept-partial", "--revision", "1"] if action == "approve" else [])) == 0, capsys.readouterr().err
         state = json.loads(capsys.readouterr().out)
     assert state["status"] == "published"
     release = tmp_path / "release.zip"

@@ -36,7 +36,40 @@ def ownership(kind):
         return "A2", ["A1"]
     if kind == "Export manifest":
         return None, [], "Export metadata; retained for traceability, not semantic source analysis."
-    return None, ["A1", "A2"]
+    return "A1", ["A2"]
+
+
+def responsibilities(kind, categories=()):
+    categories = set(categories)
+    if kind == "Export manifest":
+        return {}
+    if kind in PROGRAMS:
+        result = {"A1": ["programs"]}
+        if categories & {"branch rule", "logic"}:
+            result["A1"].append("rules")
+        if categories & {"program call", "program invocation", "dynamic call", "batch submission"}:
+            result["A1"].append("calls")
+        if categories & {"interface", "interface stream"}:
+            result["A2"] = ["interfaces"]
+        if any(c.startswith("SQL") or c in {"file declaration", "record I/O"} for c in categories):
+            result.setdefault("A2", []).append("database")
+        return result
+    if kind in {"Other", "Text"}:
+        return {"A1": ["interpretation"], "A2": ["classification"]}
+    if kind == "Copybook":
+        return {"A1": ["interpretation"], "A2": ["structure"]}
+    if kind in DDS or kind == "Db2 SQL":
+        return {"A2": ["database"]}
+    if ownership(kind)[0] == "A2":
+        return {"A2": ["interfaces"]}
+    return {"A1": ["interpretation"]}
+
+
+def assigned(sources, path, role):
+    policy = getattr(sources, "responsibilities", {}).get(path)
+    if policy is None:
+        return not (role == "A1" and sources.paths[path]["kind"] in DDS)
+    return role in policy
 
 
 def build_manifest(discovery, archive, analyses=None):
@@ -58,6 +91,9 @@ def build_manifest(discovery, archive, analyses=None):
         processing = output.get("metrics", {}).get("source_processing", {})
         processing_by_agent[role] = {row["path"]: row for row in processing.get("files", [])}
 
+    categories = defaultdict(set)
+    for fact in discovery.get("facts", []):
+        categories[fact["path"]].add(fact["category"])
     entries = []
     for path, row in sorted(files.items()):
         kind = row.get("kind", "Other")
@@ -77,6 +113,8 @@ def build_manifest(discovery, archive, analyses=None):
             "analysis_eligible": evidence_eligible,
             "disposition": ("ELIGIBLE" if evidence_eligible else "EXCLUDED" if exclusion else
                             "UNRESOLVED" if not is_classified else "UNRESOLVED"),
+            "responsibilities": responsibilities(kind, categories[path]) if evidence_eligible else {},
+            "classification_reason": "Unrecognized source type, provisional analysis required" if not is_classified else kind,
             "primary_agent": owner, "cross_agent_access": cross_access,
             "ownership_status": "RESOLVED" if owner else "UNRESOLVED",
             "exclusion_reason": exclusion[0] if exclusion else (None if evidence_eligible else row.get("encoding") or "No source lines"),
@@ -125,11 +163,15 @@ def with_processing(manifest, analyses):
 
     updated = deepcopy(manifest)
     reports = {role: {row["path"]: row for row in output.get("metrics", {}).get(
-        "source_processing", {}).get("files", [])} for role, output in analyses.items()}
+        "source_processing", {}).get("files", [])} for role, output in analyses.items() if role in {"A1", "A2"}}
+    linked = defaultdict(list)
+    for edge in analyses.get("dependency_graph", {}).get("edges", []):
+        linked[edge["source"]].append(edge["edge_id"])
     for entry in updated.get("inventory", []):
         if entry.get("entry_type") != "file":
             continue
         path = entry["path"]
+        entry["relationship_ids"] = linked[path]
         entry["evidence_processing"] = {role: records[path]["status"] for role, records in reports.items()
                                          if path in records}
         entry["semantic_analysis"] = {
@@ -148,14 +190,36 @@ def with_processing(manifest, analyses):
     return updated
 
 
-def dependency_graph(discovery):
+def dependency_graph(discovery, analyses=None):
     """Expose parser relationships without inventing targets for unresolved references."""
     nodes = [{"id": row["path"], "kind": row["kind"]} for row in discovery.get("inventory", [])]
     paths = {row["id"] for row in nodes}
     grouped = {}
-    for item in discovery.get("edges", []):
+    spans = {span["id"]: (row["path"], span["start"], span["end"])
+             for row in discovery.get("repository_manifest", {}).get("inventory", [])
+             for span in row.get("evidence_spans", [])}
+    items = list(discovery.get("edges", []))
+    static = defaultdict(list)
+    for item in items:
+        if item.get("resolved"):
+            static[item["category"], item["resolved"]].append(item)
+    for role in ("A1", "A2"):
+        output = (analyses or {}).get(role, {})
+        if output.get("metrics", {}).get("validation", {}).get("status") in {"PASSED", "PASSED_WITH_LIMITATIONS", "INCOMPLETE"}:
+            items.extend(dict(row, origin=role) for row in output.get("dependencies", []))
+    bindings = defaultdict(set)
+    for item in items:
         category, target = item["category"], item["target"]
         resolved = item.get("resolved")
+        if item.get("origin") and resolved:
+            candidates = [candidate for candidate in static[category, resolved]
+                          if any(path == candidate["path"] and start <= candidate["start"] <= end
+                                 for path, start, end in (spans[key] for key in item.get("evidence", []) if key in spans))]
+            if len({candidate["path"] for candidate in candidates}) == 1:
+                item = dict(item, path=candidates[0]["path"])
+                target = candidates[0]["target"]
+            elif item["path"] == resolved and not candidates:
+                resolved = None
         matched = resolved in paths and category not in {"dynamic call", "interface stream"}
         kind = ("internal" if matched else "dynamic" if category == "dynamic call" else
                 "external" if category == "interface stream" else "unresolved")
@@ -166,9 +230,29 @@ def dependency_graph(discovery):
             "confidence": "static candidate" if matched else "unverified binding",
             "evidence_id": item["id"], "line": item["start"], "evidence": [],
             "resolution": item.get("resolution") if matched or not resolved else "unresolved"})
-        ref = {"id": item["id"], "line": item["start"]}
-        if ref not in edge["evidence"]:
-            edge["evidence"].append(ref)
+        edge["edge_id"] = digest(json.dumps(key).encode())
+        edge["symbol"] = target
+        origin = item.get("origin", "discovery")
+        if origin not in edge.setdefault("origins", []):
+            edge["origins"].append(origin)
+        if matched:
+            bindings[(item["path"], category, target.casefold())].add(resolved)
+        if "discovery" not in edge["origins"]:
+            edge["confidence"] = item.get("certainty", "inferred") + " agent finding, runtime unverified"
+        if item.get("resolution") == "ambiguous":
+            edge["classification"] = "ambiguous"
+        for ident in item.get("evidence") or [item["id"]]:
+            ref = {"id": ident, "origin": origin}
+            if ident in spans:
+                ref.update(path=spans[ident][0], line=spans[ident][1], end=spans[ident][2])
+            elif ident == item["id"]:
+                ref.update(path=item["path"], line=item["start"], end=item.get("end", item["start"]))
+            if ref not in edge["evidence"]:
+                edge["evidence"].append(ref)
+    for edge in grouped.values():
+        edge["conflict"] = len(bindings[edge["source"], edge["category"], edge["symbol"].casefold()]) > 1
+        if edge["conflict"]:
+            edge.update(target_is_export_member=False, resolution="conflict", classification="ambiguous")
     edges = list(grouped.values())
     adjacency = defaultdict(list)
     for edge in edges:
@@ -219,3 +303,58 @@ def reachable(graph, source):
             seen.add(target)
             pending.append(target)
     return sorted(seen - {source})
+
+
+def source_changes(previous, current):
+    """Invalidate callers through both old and new dependency paths."""
+    def members(snapshot):
+        return {r["path"]: r["sha256"] for r in snapshot["inventory"]}
+
+    def relationships(snapshot):
+        return {(r["source"], r["symbol"], r["category"], r["target"], r["classification"])
+                for r in snapshot.get("dependency_graph", {}).get("edges", [])}
+
+    before, after = members(previous), members(current)
+    added, deleted = after.keys() - before.keys(), before.keys() - after.keys()
+    modified = {p for p in after.keys() & before.keys() if before[p] != after[p]}
+    counts = Counter(before.values())
+    fresh = Counter(after.values())
+    by_hash = {after[path]: path for path in added}
+    renamed = {p: by_hash[before[p]] for p in sorted(deleted)
+               if before[p] in by_hash and counts[before[p]] == fresh[before[p]] == 1}
+    old, new = relationships(previous), relationships(current)
+    affected = added | deleted | modified | {row[0] for row in old ^ new}
+    callers = defaultdict(set)
+    for path, _, _, target, kind in old | new:
+        if kind == "internal":
+            callers[target].add(path)
+        elif affected and kind != "external":
+            affected.add(path)
+    todo = list(affected)
+    while todo:
+        for caller in callers[todo.pop()] - affected:
+            affected.add(caller)
+            todo.append(caller)
+    return {"added": sorted(added), "deleted": sorted(deleted), "renamed": renamed,
+            "modified": sorted(modified), "unchanged": sorted((before.keys() & after.keys()) - modified),
+            "affected": sorted(affected), "changed_relationships": sorted(old ^ new),
+            "reuse_candidates": sorted(after.keys() - affected)}
+
+
+def component_signature(manifest, path):
+    """Only allow exact context reuse for closed, statically resolved components."""
+    members = {r["path"]: r for r in manifest.get("inventory", []) if r["entry_type"] == "file"}
+    pending, visited = [path], {}
+    while pending:
+        name = pending.pop()
+        if name in visited:
+            continue
+        row = members.get(name)
+        if not row or row["classification_status"] != "CLASSIFIED":
+            return None
+        edges = row["dependencies"]
+        if any(not edge["resolved_path"] for edge in edges):
+            return None
+        visited[name] = [row["sha256"], row["source_type"], row["responsibilities"], edges]
+        pending.extend(edge["resolved_path"] for edge in edges)
+    return digest(json.dumps(visited, sort_keys=True).encode())

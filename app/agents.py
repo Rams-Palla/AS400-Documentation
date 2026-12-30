@@ -341,6 +341,10 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
 
     settings = direct_settings()
     assets = blueprint(agent_id)
+    from .workflow import pipeline_code_signature
+    from .repository_manifest import component_signature
+    policy = pipeline_code_signature() if cache else None
+    signatures = {}
     lifecycle = assets[3]
     default_schema = output_contract(agent_id, sources is not None)
     totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": None,
@@ -375,17 +379,23 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                         "sections": list(context.sections), "scope": context.scope[:500],
                         "input": {"sha256": digest(payload_bytes), "evidence_count": len(evidence_refs),
                                   "evidence_refs": evidence_refs}}
-            response_key = None
+            component_key = response_key = None
             if cache:
                 store, folder = cache
                 inputs = [agent_id, "direct", "provider-token-limits", settings, schema.model_json_schema(), payload]
                 prompt_files = [ROOT / "app" / name for name in ("agent_runner.py", "direct.py")]
                 prompt_signature = digest(encode([(path.name, digest(path.read_bytes())) for path in prompt_files]))
-                inputs += ["request-prompt-code-v1", prompt_signature]
+                inputs += ["request-prompt-code-v2", prompt_signature, policy]
                 if agent_id == "A3":
                     section_prompts = BLUEPRINT / "agents" / "A3" / "section-prompts.json"
                     inputs += ["a3-section-prompts-v1", digest(section_prompts.read_bytes())]
                 if sources is not None:
+                    if agent_id in {"A1", "A2"} and context.scope in sources.paths:
+                        if context.scope not in signatures:
+                            signatures[context.scope] = component_signature(sources.repository_manifest, context.scope)
+                        if signatures[context.scope]:
+                            identity = digest(encode([inputs, assets, signatures[context.scope], sources.policy_signature]))
+                            component_key = f"{folder}/validated/{agent_id}/{identity}.json"
                     inputs += ["source-v1", sources.archive_sha256, sources.policy_signature, assets]
                     if agent_id == "A3":
                         inputs.append("business-module-authoring-v1")
@@ -394,8 +404,18 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                     inputs.append(NARRATIVE_INSTRUCTIONS)
                 fingerprint = digest(encode(inputs))
                 key = f"{folder}/{agent_id}/{fingerprint}.json"
-                if store.exists(key):
-                    cached = schema.model_validate_json(store.read(key)).model_dump()
+                reusable = (component_key and context.scope in getattr(sources, "change_plan", {}).get("reuse_candidates", [])
+                            and store.exists(component_key) and not store.exists(key))
+                if reusable or store.exists(key):
+                    if reusable:
+                        saved = json.loads(store.read(component_key))
+                        if digest(encode(saved["value"])) != saved["sha256"]:
+                            raise ValueError("Component cache checksum mismatch")
+                        cached = schema.model_validate(saved["value"]).model_dump()
+                        key = component_key
+                        totals["component_cache_hits"] = totals.get("component_cache_hits", 0) + 1
+                    else:
+                        cached = schema.model_validate_json(store.read(key)).model_dump()
                     output_refs = sorted({evidence_id for claim in cached.get("claims", [])
                                           for evidence_id in claim.get("evidence", [])})
                     totals["execution_events"].append({**activity, "status": "response_cache_hit",
@@ -520,6 +540,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             value["claims"] = accepted
             if cache and not discarded_all:
                 store.put(key, encode(value))
+                if component_key and not result.tool_calls and not value.get("dependencies") and not value["gaps"]:
+                    totals.setdefault("component_candidates", []).append((component_key, key))
             output_evidence = sorted({evidence_id for row in [*value["claims"], *value.get("dependencies", [])]
                                       for evidence_id in row.get("evidence", [])})
             totals["execution_events"].append({**activity, "status": "completed",
@@ -751,7 +773,8 @@ def source_contexts(discovery, sources, feedback, sections, agent_id):
             hints[fact["path"]].append(fact)
     incoming, outgoing = source_relationships(discovery)
     for path in sources.index():
-        if agent_id == "A1" and sources.paths[path]["kind"] in DDS:
+        from .repository_manifest import assigned
+        if not assigned(sources, path, agent_id):
             continue
         supplemental, provenance = source_support(discovery, sources, path, incoming, outgoing, limit=1800)
         from .config import BATCH_BYTES
@@ -809,7 +832,13 @@ def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None, s
         else:
             yield snapshot
         return
-def collect_dependencies(outputs, sources):
+def collect_dependencies(outputs, sources, discovery=None):
+    # Citations may name both ends in either order. Only a unique cited
+    # statement can override the submitted origin before A3 indexes it.
+    static = defaultdict(list)
+    for row in (discovery or {}).get("edges", []):
+        if row.get("resolved"):
+            static[row["category"], row["resolved"]].append(row)
     edges = {}
     for output in outputs:
         for candidate in output["dependencies"]:
@@ -822,10 +851,22 @@ def collect_dependencies(outputs, sources):
                 continue
             resolved = candidate["target_path"]
             resolved = resolved if resolved in sources.paths and candidate["certainty"] == "observed" else ""
+            matches = {}
+            for citation in candidate["evidence"]:
+                location = sources.resolve(citation)
+                if not location:
+                    continue
+                for row in static[candidate["category"], resolved]:
+                    if (row["path"] == location["path"] and
+                            location["start"] <= row["start"] <= location["end"]):
+                        matches.setdefault(row["path"], (citation, location, row))
+            if len(matches) == 1:
+                key, span, statement = next(iter(matches.values()))
+                target = statement["target"]
             edge = {"id": key, "path": span["path"], "start": span["start"], "target": target,
                     "resolved": resolved, "resolution": "export candidate" if resolved else "unresolved",
                     "category": candidate["category"], "certainty": candidate["certainty"] if resolved else "unresolved",
-                    "evidence": list(dict.fromkeys(candidate["evidence"]))}
+                    "evidence": list(dict.fromkeys([key, *candidate["evidence"]]))}
             edges[(key, edge["category"], target, resolved)] = edge
     return list(edges.values())
 
@@ -841,7 +882,7 @@ def add_metrics(totals, extra):
     for key, value in extra.items():
         if key == "concurrency":
             totals[key] = max(totals.get(key, 1), value)
-        elif key in {"execution_events", "tool_call_details", "source_tool_reads"} and isinstance(value, list):
+        elif key in {"execution_events", "tool_call_details", "source_tool_reads", "component_candidates"} and isinstance(value, list):
             totals.setdefault(key, []).extend(value)
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             totals[key] = (totals.get(key) or 0) + value
@@ -1638,7 +1679,7 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
         filtered.append(entry)
     result["claims"] = [{**entry, "id": f"{agent_id}-{n:05}"} for n, entry in enumerate(filtered, 1)]
     if sources is not None and agent_id in {"A1", "A2"}:
-        result["dependencies"] = collect_dependencies([result], sources)
+        result["dependencies"] = collect_dependencies([result], sources, discovery)
         if agent_id == "A2":
             result["gaps"].append("Runtime library lists, overrides, and external object bindings require confirmation.")
     if sources is not None and agent_id == "A3" and "dependencies" in sections:
@@ -1663,6 +1704,11 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
             agent_id, sources, result, totals.get("execution_events", []))
     from .agent_validation import validate_agent_output
     result["metrics"]["validation"] = validate_agent_output(agent_id, result, discovery, sources, prior if agent_id == "A3" else ())
+    candidates = result["metrics"].pop("component_candidates", [])
+    if candidates and result["metrics"]["validation"]["status"] in {"PASSED", "PASSED_WITH_LIMITATIONS"}:
+        for target_key, origin_key in candidates:
+            value = json.loads(cache[0].read(origin_key))
+            cache[0].put(target_key, encode({"value": value, "sha256": digest(encode(value))}))
     if agent_id == "A3" and section is None and application_scope and sources is not None and AGENT_RUNTIME == "direct":
         canonical = refine_operations(discovery, result, feedback, cache, sources, application_scope, prior,
                                       require_operations=False)

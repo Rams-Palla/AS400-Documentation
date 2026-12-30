@@ -133,6 +133,7 @@ class SourceEvidence:
         self.files = unpack(archive, lazy=True)
         self.metadata = manifest(self.files)
         self.repository_manifest = discovery.get("repository_manifest", {})
+        self.responsibilities = {r["path"]: r["responsibilities"] for r in self.repository_manifest.get("inventory", []) if "responsibilities" in r}
         self.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
         self.members = defaultdict(list)
         self.ids = {}
@@ -155,6 +156,7 @@ class SourceEvidence:
         instance.files = {}
         instance.metadata = {}
         instance.repository_manifest = discovery.get("repository_manifest", {})
+        instance.responsibilities = {r["path"]: r["responsibilities"] for r in instance.repository_manifest.get("inventory", []) if "responsibilities" in r}
         instance.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
         if set(instance.paths) != set(cached_lines):
             raise ValueError("Cached source member set does not match the discovery inventory.")

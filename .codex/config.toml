@@ -1,0 +1,20 @@
+# Default coordinator model: balances reasoning quality with 5-hour quota preservation
+model = "gpt-6.2-astra"
+model_reasoning_effort = "medium"
+
+[agents]
+enabled = true
+max_threads = 3
+max_depth = 1
+
+[agents.code_explorer]
+description = "Fast, read-only codebase tracing across app/, blueprints/, docs/, and tests/fixtures/."
+config_file = "agents/code_explorer.toml"
+
+[agents.fast_worker]
+description = "Scoped unit tests in tests/, evaluation scripts in scripts/, and isolated JSON or Markdown blueprint edits."
+config_file = "agents/fast_worker.toml"
+
+[agents.deep_architect]
+description = "Complex multi-file refactoring across app/agents.py, app/assembly.py, app/workflow.py, and semantic recovery or completeness-gate debugging."
+config_file = "agents/deep_architect.toml"

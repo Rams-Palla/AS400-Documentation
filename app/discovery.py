@@ -11,7 +11,7 @@ from zipfile import BadZipFile, ZipFile
 from .config import MAX_ARCHIVE, MAX_EXPANDED, ROOT
 from .store import digest, data_size
 from pathlib import Path
-from .config import MAX_FILES
+from .config import MAX_FILES, MAX_MEMBER
 from collections.abc import Mapping
 
 KINDS = {
@@ -100,6 +100,8 @@ def unpack(data, *, validate_only=False, lazy=False):
                     raise ValueError("ZIP contains an unsafe path, link or encrypted member.")
                 if info.is_dir():
                     continue
+                if info.file_size > MAX_MEMBER:
+                    raise ValueError(f"Member {path} exceeds SOURCE_MAX_MEMBER_BYTES ({MAX_MEMBER}).")
                 if path.casefold() in seen:
                     raise ValueError("ZIP contains duplicate member paths.")
                 seen.add(path.casefold())

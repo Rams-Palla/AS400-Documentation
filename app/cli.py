@@ -53,6 +53,7 @@ def show(project):
     report = {"project": project["id"], "name": project["name"], "source": project["source"],
               "releases": project["releases"], "controller": MODE, "agent_runtime": AGENT_RUNTIME}
     if run:
+        report["readiness"] = run.get("quality", {}).get("repository_completeness", run["artifacts"].get("analysis", {}).get("runtime", {}).get("completeness_gate"))
         report.update(agent_runtime=run_agent_runtime(run), run_id=run["id"], revision=run["revision"],
                       analysis_input=run.get("analysis_input", "facts-v1"),
                       status=run["status"], phase=PHASES[run["phase"]],
@@ -121,7 +122,7 @@ def start(store, args, actor):
     with staging(DATA) as (workspace, bind):
         name, data, origin = snapshot(args.source, workspace=workspace)
         staged = add_source(store, project_id, name, data, origin, actor)
-        project = add_run(store, project_id, [], actor, source_sha=staged["source"]["sha256"])
+        project = add_run(store, project_id, [], actor, source_sha=staged["source"]["sha256"], allow_partial=args.allow_partial)
         bind(current(project)["id"])
         if hasattr(args, "bind_remote"):
             args.bind_remote(current(project)["id"])
@@ -158,7 +159,10 @@ def decision(store, project, args, actor):
     phase, revision = PHASES[run["phase"]], run["revision"]
     payload = {"project_id": project["id"], "run_id": run["id"], "actor": actor, "phase": None,
                "feedback": "", "expected_revision": revision, "expected_phase": phase, "command_id": uuid4().hex}
-    if args.command == "feedback":
+    if args.command in {"promote", "abandon"}:
+        payload.update(action=args.command, expected_revision=args.revision,
+                       execution_id=args.execution_id, feedback=args.reason)
+    elif args.command == "feedback":
         draft = run["artifacts"].get("assembly")
         if not draft or phase != "assembly" or run["status"] != "awaiting_review":
             raise Conflict("A draft must be awaiting review to submit structured feedback.")
@@ -201,6 +205,8 @@ def decision(store, project, args, actor):
                        dox_key=key, dox_sha256=sha)
     else:
         payload.update(action=args.command, expected_revision=getattr(args, "revision", None) or revision)
+    if getattr(args, "accept_partial", False):
+        payload["accept_partial"] = True
     return submit_decision(store, project, args.timeout, payload)
 
 
@@ -260,6 +266,8 @@ def interactive_run(store, project, args, actor):
             "failed": "retry / leave",
             "rejected": "revise SECTION / rerun PHASE / leave",
         }
+        if status == "awaiting_review" and run["quality"].get("repository_completeness", {}).get("publication_readiness") == "PARTIAL_ONLY":
+            options[status] += " / approve-partial (accept documented limitations)"
         if status not in options:
             show(project)
             return 1
@@ -274,6 +282,9 @@ def interactive_run(store, project, args, actor):
                 response = input(f"{phase} revision {run['revision']} [{options[status]}]: ").strip()
                 action, _, target = response.casefold().partition(" ")
                 target = target.strip()
+                if action == "approve-partial" and status == "awaiting_review":
+                    action = "approve"
+                    response = "approve-partial"
                 if action == "leave":
                     show(project)
                     return int(status == "failed")
@@ -309,6 +320,8 @@ def interactive_run(store, project, args, actor):
             else:
                 payload = {"action": "publish" if action == "proceed" else action,
                            "phase": target if action == "rerun" else None}
+            if response.casefold() == "approve-partial":
+                payload["accept_partial"] = True
             project = submit_decision(store, project, args.timeout, {
                 **payload, "project_id": project["id"], "run_id": run["id"], "actor": actor,
                 "feedback": feedback, "expected_revision": run["revision"], "expected_phase": phase,
@@ -355,6 +368,15 @@ def parser():
     remote.add_argument("--timeout", type=int, default=900)
     remote.add_argument("--interactive", action="store_true", help="Review and publish in one session")
     remote.add_argument("--port", type=int, help="Serve the draft at review and the final release after publication")
+    for source_command in (run, remote):
+        source_command.add_argument("--allow-partial", action="store_true")
+    for operation in ("promote", "abandon"):
+        control = commands.add_parser(operation)
+        control.add_argument("project")
+        control.add_argument("execution_id")
+        control.add_argument("--revision", type=int, required=True)
+        control.add_argument("--reason", required=True)
+        control.add_argument("--timeout", type=int, default=900)
     agent_run = commands.add_parser("agent-run", help="Run A1, A2, or A3 independently against a saved run")
     agent_run.add_argument("project")
     agent_run.add_argument("--agent", choices=("A1", "A2", "A3"), required=True)
@@ -408,6 +430,7 @@ def parser():
         if name == "attachment":
             sub.add_argument("item")
             sub.add_argument("--index", type=int, default=1)
+    commands.choices["approve"].add_argument("--accept-partial", action="store_true")
     return root
 
 

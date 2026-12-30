@@ -62,7 +62,6 @@ def _write_cache(store, project_id, source, discovery, archive):
     index_key, identity = cache_index_key(project_id, source["sha256"], discovery, policy)
     if store.exists(index_key):
         index = store.read(index_key)
-        import json
         return {"index_key": index_key, "status": "persistent-hit", "members": len(json.loads(index)["entries"]),
                 "bytes_read_from_source": 0, "index_sha256": digest(index)}
 
@@ -77,7 +76,13 @@ def _write_cache(store, project_id, source, discovery, archive):
         member = snapshot.paths[path]
         record = {"path": path, "sha256": member["sha256"], "kind": member["kind"],
                   "line_count": member["line_count"], "lines": snapshot.lines(path)}
-        payload = zlib.compress(encode(record), level=6)
+        compressor = zlib.compressobj(6)
+        parts = []
+        for token in json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).iterencode(record):
+            block = compressor.compress(token.encode())
+            if block:
+                parts.append(block)
+        payload = b"".join([*parts, compressor.flush()])
         member_key = f"{folder}/m/{digest(path.encode())[:32]}.z"
         store.put(member_key, payload)
         entries[path] = {"key": member_key, "payload_sha256": digest(payload),
@@ -129,9 +134,11 @@ def load_source_evidence(store, project_id, source, discovery):
         with _LOAD_LOCK:
             snapshot = _load_cached_source(store, index_key, source["sha256"], policy,
                                            encode(identity).decode(), inventory_payload)
+        snapshot.change_plan = discovery.get("source_changes", {})
         return snapshot, {"status": "persistent-hit", "members": len(snapshot.paths), "archive_reads": 0}
     archive = source_data(store, source["key"])
     snapshot = SourceEvidence(archive, discovery)
+    snapshot.change_plan = discovery.get("source_changes", {})
     result = _write_cache(store, project_id, source, discovery, archive)
     return snapshot, {"status": result["status"], "members": result["members"],
                       "archive_reads": 1 if result["bytes_read_from_source"] else 0}

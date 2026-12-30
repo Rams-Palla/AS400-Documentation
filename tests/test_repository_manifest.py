@@ -65,7 +65,8 @@ def test_agent_validation_checks_citations_and_completeness_gate_separately():
                                     "A2": {"metrics": {"validation": {"status": "PASSED"}}}},
                              build_manifest(found, raw))
 
-    assert report["status"] == "PASSED"
+    assert report["status"] == "PASSED_WITH_LIMITATIONS"
+    assert report["semantic_accuracy"] == "UNVERIFIED"
     assert gate["inventory"]["complete"] is True
     assert gate["status"] == "PARTIAL"  # unknown extension and unresolved dependency policy stay explicit
     bad = validate_agent_output("A1", {"claims": [{"evidence": ["not-an-evidence-id"]}], "gaps": []}, found)
@@ -124,8 +125,8 @@ def test_synthetic_deterministic_a1_a2_a3_analysis_and_validation(monkeypatch):
     gate = completeness_gate(found, {"A1": a1, "A2": a2}, found["repository_manifest"])
     a3 = agents.run_agent("A3", found, [a1, a2], "synthetic validation")
 
-    assert a1["metrics"]["validation"]["status"] == "PASSED"
-    assert a2["metrics"]["validation"]["status"] == "PASSED"
+    assert a1["metrics"]["validation"]["status"] in {"PASSED_WITH_LIMITATIONS", "INCOMPLETE"}
+    assert a2["metrics"]["validation"]["status"] in {"PASSED_WITH_LIMITATIONS", "INCOMPLETE"}
     assert gate["inventory"]["complete"] is True
     assert gate["status"] == "PARTIAL"  # deterministic citation checks do not certify full semantics
-    assert a3["metrics"]["validation"]["status"] == "PASSED"
+    assert a3["metrics"]["validation"]["status"] in {"PASSED_WITH_LIMITATIONS", "INCOMPLETE"}

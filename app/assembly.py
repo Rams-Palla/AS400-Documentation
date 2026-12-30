@@ -6,6 +6,8 @@ import re
 import shutil
 import subprocess
 from collections import Counter, defaultdict
+from collections.abc import Mapping, MutableMapping
+from functools import lru_cache
 from contextlib import contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -335,7 +337,7 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     if repository_manifest:
         doc["repository_manifest"] = repository_manifest
     if discovery.get("dependency_graph"):
-        doc["dependency_graph"] = discovery["dependency_graph"]
+        doc["dependency_graph"] = (analysis or {}).get("dependency_graph") or discovery["dependency_graph"]
     from .calculations import calculation_sites, published_notes
     if original is not None:
         doc["calculation_sites"] = redact_record([
@@ -665,10 +667,79 @@ def run_renderer(command, cwd):
         raise RuntimeError(f"Documentation renderer {Path(command[0]).name} failed (exit {result.returncode}).")
 
 
-def package(doc, snapshot=None, *, prepare_only=False, approved_dox=None):
+
+class _BrowsableSources(Mapping):
+    """Expose numbered redacted lines without retaining all decoded members."""
+    def __init__(self, snapshot):
+        self.paths = {path: member for path, member in snapshot.paths.items() if member.get("line_count")} if snapshot else {}
+
+        @lru_cache(maxsize=4)
+        def load(path):
+            lines = redact_lines(snapshot.lines(path), structural=self.paths[path]["kind"] in PROGRAMS)
+            return dict(enumerate(lines, 1))
+
+        self.load = load
+
+    def __iter__(self):
+        return iter(self.paths)
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __contains__(self, path):
+        return path in self.paths
+
+    def __getitem__(self, path):
+        if path not in self.paths:
+            raise KeyError(path)
+        return self.load(path)
+
+
+class _PackageAssets(MutableMapping):
+    """Spool large rendered assets under opaque local names for the lifetime of one package."""
+    def __init__(self, root):
+        self.root = root
+        self.entries = {}
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __getitem__(self, name):
+        value = self.entries[name]
+        return value if isinstance(value, bytes) else value.read_bytes()
+
+    def __delitem__(self, name):
+        value = self.entries.pop(name)
+        if not isinstance(value, bytes):
+            value.unlink()
+
+    def __setitem__(self, name, value):
+        from .config import MIN_FREE
+        if self.root is not None and len(value) >= 16384:
+            if shutil.disk_usage(self.root).free < MIN_FREE + len(value):
+                raise ValueError("Insufficient documentation staging space.")
+            path = self.root / digest(name.encode())
+            path.write_bytes(value)
+            self.entries[name] = path
+        else:
+            self.entries[name] = value
+
+
+def package(doc, snapshot=None, *, prepare_only=False, approved_dox=None, output=None):
+    from tempfile import TemporaryDirectory
+    from contextlib import nullcontext
+    scope = (TemporaryDirectory(dir=output.parent if output is not None else None, prefix="assets-")
+             if prepare_only or output is not None else nullcontext())
+    with scope as root:
+        return _package(doc, snapshot, prepare_only, approved_dox, output, _PackageAssets(Path(root) if root else None))
+
+
+def _package(doc, snapshot, prepare_only, approved_dox, output, assets):
     from .module_site import BusinessSite, file_key, render_doxygen
 
-    assets = {}
     members, runbook, _ = build_reference(doc, snapshot)
     from .dsi import build_dsi, structure_graph
     dsi = build_dsi(doc, members, snapshot) if snapshot is not None else {
@@ -679,12 +750,7 @@ def package(doc, snapshot=None, *, prepare_only=False, approved_dox=None):
                                          "relationships": [], "counts": {}}}
     doc.update(dsi)
     doc["quality"]["dsi_01"] = dsi["data_relationship_validation"]
-    sources = {}
-    if snapshot is not None:
-        for path, member in snapshot.paths.items():
-            lines = tuple(redact_lines(snapshot.lines(path), structural=member["kind"] in PROGRAMS))
-            if lines:
-                sources[path] = dict(enumerate(lines, 1))
+    sources = _BrowsableSources(snapshot)
     for trace in doc["traceability"]:
         for ref in trace["evidence"]:
             lines = sources.get(ref["path"], {})
@@ -771,6 +837,7 @@ def package(doc, snapshot=None, *, prepare_only=False, approved_dox=None):
                 trace["claim_id"] for trace in doc["traceability"]}:
             raise ValueError("Documentation claims and traceability records do not reconcile.")
         site = BusinessSite(doc, members, sources, graph_names, bool(dot), snapshot=snapshot)
+        site.readiness = doc["quality"].get("repository_completeness", {}).get("publication_readiness")
         dox_review = render_doxygen(site, temp, doxygen, dot, assets,
                                     prepare_only=prepare_only, approved_dox=approved_dox)
         if prepare_only:
@@ -943,9 +1010,15 @@ def package(doc, snapshot=None, *, prepare_only=False, approved_dox=None):
         assets["documentation.json"] = encode(doc)
         assets["bundle-manifest.json"] = encode({"source_sha256": doc["source_sha256"], **doc.get("provenance", {}),
             "files": [{"path": name, "bytes": len(data), "sha256": digest(data)}
-                      for name, data in sorted(assets.items()) if name != "bundle-manifest.json"]})
-    memory = io.BytesIO()
+                      for name in sorted(assets) if name != "bundle-manifest.json" for data in (assets[name],)]})
+    from .config import MIN_FREE
+    memory = output if output is not None else io.BytesIO()
+    if output is not None and shutil.disk_usage(output.parent).free < MIN_FREE + sum(map(len, assets.values())):
+        raise ValueError("Insufficient documentation packaging space.")
     with ZipFile(memory, "w", ZIP_DEFLATED) as archive:
-        for name, data in assets.items():
-            archive.writestr(name, data)
-    return memory.getvalue()
+        for name in list(assets):
+            data = assets.pop(name)
+            with archive.open(name, "w", force_zip64=len(data) >= 2**31) as stream:
+                for start in range(0, len(data), 262144):
+                    stream.write(data[start:start + 262144])
+    return output if output is not None else memory.getvalue()

@@ -230,7 +230,7 @@ def test_interactive_review_revises_only_selected_section_and_publishes(model_wi
     store = LocalStore(tmp_path / "store")
     monkeypatch.setattr(cli, "get_store", lambda: store)
     choices = iter(["approve", "reject", "Clarify the rule outcome.", "revise rules", "Clarify the rule outcome.",
-                    "approve", "approve", "proceed"])
+                    "approve", "approve-partial", "proceed"])
     monkeypatch.setattr("builtins.input", lambda _: next(choices))
     source = tmp_path / "input.zip"
     with ZipFile(source, "w") as archive:
@@ -376,7 +376,7 @@ def test_direct_model_source_zip_to_published_release(model_wire, tmp_path, monk
     second = approve_source(capsys)
     assert second["revision"] == 2 and second["status"] == "awaiting_review"
     assert any(entry.get("engine", "").startswith("A3 via ") for entry in second["history"])
-    assert cli.main(["approve", project, "--revision", "2"]) == 0
+    assert cli.main(["approve", project, "--accept-partial", "--revision", "2"]) == 0
     capsys.readouterr()
     assert cli.main(["publish", project]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "published"
@@ -413,7 +413,7 @@ def test_ai_first_publishes_dependency_absent_from_regex_hints(model_wire, tmp_p
     assert cli.main(["run", str(source), "--name", "Original source fixture"]) == 0
     draft = approve_source(capsys)
     assert draft["analysis_input"] == "source-v1"
-    assert cli.main(["approve", draft["project"], "--revision", "1"]) == 0
+    assert cli.main(["approve", draft["project"], "--accept-partial", "--revision", "1"]) == 0
     capsys.readouterr()
     assert cli.main(["publish", draft["project"]]) == 0
     release = json.loads(capsys.readouterr().out)
@@ -439,5 +439,32 @@ def test_ai_first_publishes_dependency_absent_from_regex_hints(model_wire, tmp_p
 def approve_source(capsys):
     prepared = json.loads(capsys.readouterr().out)
     assert prepared["status"] == "awaiting_dox_review", prepared.get("error")
-    assert cli.main(["approve", prepared["project"], "--revision", str(prepared["revision"])]) == 0
+    assert cli.main(["approve", prepared["project"], "--accept-partial", "--revision", str(prepared["revision"])]) == 0
     return json.loads(capsys.readouterr().out)
+
+
+def test_component_reuse_across_snapshots(model_wire, tmp_path):
+    from app.repository_manifest import build_manifest, dependency_graph, source_changes
+    cache = (LocalStore(tmp_path), "responses")
+
+    def analyze(field, previous=None, feedback=""):
+        raw = io.BytesIO()
+        with ZipFile(raw, "w") as z:
+            z.writestr("DEMO/INQUIRY.RPGLE", "**free\nif account = *blanks;\n return;\nendif;")
+            z.writestr("DEMO/UNRELATED.PF", "     A          R ITEM\n     A            " + field + " 10A")
+        data = raw.getvalue()
+        d = discover(data)
+        d["repository_manifest"] = build_manifest(d, data)
+        d["dependency_graph"] = dependency_graph(d)
+        src = SourceEvidence(data, d)
+        if previous:
+            src.change_plan = source_changes(previous, d)
+        result = agents.run_agent("A1", d, [], feedback, cache, src)
+        return d, result["metrics"]
+
+    first, initial = analyze("FIELD")
+    assert initial["requests"] == 1
+    second, reused = analyze("OTHER", first)
+    assert reused.get("component_cache_hits") == 1 and reused["requests"] == 0
+    _, refreshed = analyze("LAST", second, "Describe the return condition.")
+    assert refreshed["requests"] == 1

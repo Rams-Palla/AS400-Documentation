@@ -3,7 +3,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import datetime, timezone
-from .store import data_size, source_data
+from .agent_validation import USABLE
+from .store import data_size, source_data, download_scope
 from uuid import uuid4
 
 from .agents import local_review, run_agent
@@ -61,7 +62,7 @@ def add_source(store, project_id, file_name, data, origin, actor):
     return store.edit(project_id, apply)
 
 
-def add_run(store, project_id, gates, actor, source_sha=None):
+def add_run(store, project_id, gates, actor, source_sha=None, allow_partial=False):
     gates = list(dict.fromkeys([*gates, *DEFAULT_GATES]))
     model_config = {"direct_model": direct_settings()} if MODE == "local" and AGENT_RUNTIME == "direct" else {}
     def change(p):
@@ -73,7 +74,7 @@ def add_run(store, project_id, gates, actor, source_sha=None):
             raise Conflict("An execution is already active.")
         run = {"id": uuid4().hex, "created": timestamp(), "finished": None, "status": "queued",
                "phase": 0, "revision": 1, "attempt": 0, "source": p["source"], "gates": gates,
-               "artifacts": {}, "versions": [], "approvals": {}, "history": [], "feedback": {},
+               "allow_partial": allow_partial, "artifacts": {}, "versions": [], "approvals": {}, "history": [], "feedback": {},
                "error": None, "quality": {}, "dispatch": "pending", "agent_runtime": AGENT_RUNTIME,
                "analysis_input": "source-v1" if AGENT_RUNTIME == "direct" else "facts-v1", **model_config}
         event(run, "run_started", actor)
@@ -174,7 +175,7 @@ def phase_checkpoint_key(project, run, task, agent, discovery, sources, feedback
     cached_prior = ([{key: value for key, value in row.items() if key != "metrics"} for row in prior]
                     if isinstance(prior, list) else prior)
     identity = ["agent-phase-checkpoint-v2", BATCH_BYTES, task["phase"], agent, run["source"]["sha256"],
-                digest(encode(discovery)), sources.policy_signature if sources else None,
+                digest(encode({k: v for k, v in discovery.items() if k != "source_changes"})), sources.policy_signature if sources else None,
                 run_agent_runtime(run), MODE, run.get("analysis_input"), model,
                 pipeline_code_signature(), feedback, project["name"], section,
                 digest(encode(cached_prior)) if cached_prior is not None else None,
@@ -216,7 +217,8 @@ def run_cached_agent(store, key, run, agent, produce):
 
 def execute(store, task, agent=None):
     try:
-        return _execute(store, task, agent)
+        with download_scope(store, task["run_id"]):
+            return _execute(store, task, agent)
     except Exception as exc:
         try:
             write_phase_activity(store, task, "failed", agent=agent, error=error_code(exc))
@@ -268,6 +270,16 @@ def _execute(store, task, agent=None):
         source_cache = ensure_source_cache(store, task["project_id"], run["source"], result, archive)
         result["repository_manifest"] = build_manifest(result, archive if archive is not None else source_data(store, run["source"]["key"]))
         result["dependency_graph"] = dependency_graph(result)
+        from .repository_manifest import source_changes
+        previous = next((item for item in reversed(project["runs"]) if item["id"] != run["id"]
+                         and "discovery" in item.get("artifacts", {})), None)
+        if previous:
+            old = get_input(store, previous, "discovery")
+            if "analysis" in previous["artifacts"]:
+                old["dependency_graph"] = get_input(store, previous, "analysis").get("dependency_graph", {})
+            if all("symbol" in edge for edge in old.get("dependency_graph", {}).get("edges", [])):
+                result["source_changes"] = source_changes(old, result)
+                store.put(base + "/source-changes.json", encode(result["source_changes"]))
         manifest_key = base + "/repository-manifest.json"
         graph_key = base + "/dependency-graph.json"
         store.put(manifest_key, encode(result["repository_manifest"]))
@@ -275,6 +287,15 @@ def _execute(store, task, agent=None):
         runtime = {"discovery_checkpoint": discovery_cache, "source_file_cache": source_cache,
                    "repository_manifest_ref": manifest_key, "dependency_graph_ref": graph_key}
         record("discovery.files", len(result["inventory"]))
+    elif phase == "analysis" and agent and agent in run.get("promoted", {}):
+        from .agent_validation import validate_agent_output
+        ref = run["promoted"][agent]
+        result = read_json(store, ref)
+        validation = validate_agent_output(agent, result, discovery, sources)
+        if validation["status"] not in USABLE:
+            raise Conflict("Promoted output failed revalidation.")
+        runtime = result["metrics"] = {**result["metrics"], "validation": validation,
+            "promoted_from": ref, "requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}
     elif phase == "analysis" and agent:
         checkpoint_key = phase_checkpoint_key(project, run, task, agent, discovery, sources, feedback)
         result = run_cached_agent(store, checkpoint_key, run, agent,
@@ -286,8 +307,10 @@ def _execute(store, task, agent=None):
         result = {name: read_json(store, base + f"/{name}-data.json")
                   for name in ("A1", "A2")}
         from .repository_manifest import with_processing
+        from .repository_manifest import dependency_graph
+        result["dependency_graph"] = dependency_graph(discovery, result)
         result["repository_manifest"] = with_processing(discovery.get("repository_manifest", {}), result)
-        result["dependency_graph"] = discovery.get("dependency_graph", {})
+        store.put(base + "/dependency-graph.json", encode(result["dependency_graph"]))
         manifest_key = base + "/repository-manifest.json"
         store.put(manifest_key, encode(result["repository_manifest"]))
         from .agent_validation import completeness_gate
@@ -296,10 +319,17 @@ def _execute(store, task, agent=None):
         runtime = {name: result[name]["metrics"] for name in ("A1", "A2")}
         runtime["completeness_gate"] = result["completeness_gate"]
         runtime["repository_manifest_ref"] = manifest_key
+        runtime["incremental"] = {"changes": discovery.get("source_changes"), "roles": {
+            role: {field: result[role]["metrics"].get(field, 0) for field in
+                   ("component_cache_hits", "requests", "phase_checkpoint_hits", "checkpoint_model_requests_avoided")}
+            for role in ("A1", "A2")}}
     elif phase in {"documentation", "evidence"}:
         if phase == "documentation":
             prior = get_input(store, run, "analysis")
+            discovery["dependency_graph"] = prior.get("dependency_graph", discovery.get("dependency_graph"))
             gate = prior.get("completeness_gate")
+            if gate and gate["status"] == "INCOMPLETE" and not run.get("allow_partial"):
+                raise Conflict("Missing analyst batches. Retry analysis or request a partial draft.")
             if discovery.get("repository_manifest") and not gate:
                 raise Conflict("Missing pre-A3 report. Rerun analysis.")
             if gate and gate.get("status") == "BLOCKED":
@@ -319,7 +349,11 @@ def _execute(store, task, agent=None):
             calculations = bool(selected and selected["section"] == "calculation-gaps")
             operations = bool(selected and selected["section"] == "operation-ownership")
             narratives = bool(selected and selected["section"] == "workflow-narratives")
-            if narratives:
+            if "A3" in run.get("promoted", {}):
+                ref = run["promoted"]["A3"]
+                result = read_json(store, ref)
+                result["metrics"].update(promoted_from=ref, requests=0, input_tokens=0, output_tokens=0, estimated_cost=0)
+            elif narratives:
                 from .agents import refine_workflow_narratives
                 result = refine_workflow_narratives(preceding, read_json(store, selected["assembly_key"]), feedback, cache, sources)
             elif operations:
@@ -343,13 +377,6 @@ def _execute(store, task, agent=None):
                                       section=selected_section, application_scope=project["name"]))
                 if source_cache_metrics:
                     result["metrics"]["source_file_cache"] = source_cache_metrics
-            from .agent_validation import validate_agent_output
-            validation = validate_agent_output("A3", result, discovery, sources, inputs)
-            result.setdefault("metrics", {})["validation"] = validation
-            if limitation:
-                result["gaps"] = list(dict.fromkeys([*result["gaps"], *limitation]))
-            if validation["status"] == "FAILED":
-                raise Conflict("A3 output failed deterministic source-reference validation.")
             if selected and not (material or calculations or operations or narratives):
                 fresh_claims = result["claims"]
                 ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}
@@ -366,6 +393,13 @@ def _execute(store, task, agent=None):
                 for retained in ("canonical_operations", "calculation_documentation", "calculation_gaps", "workflow_narratives"):
                     if retained in preceding:
                         result[retained] = preceding[retained]
+            from .agent_validation import validate_agent_output
+            validation = validate_agent_output("A3", result, discovery, sources, inputs)
+            result.setdefault("metrics", {})["validation"] = validation
+            if limitation:
+                result["gaps"] = list(dict.fromkeys([*result["gaps"], *limitation]))
+            if validation["status"] == "FAILED":
+                raise Conflict("A3 output failed deterministic source-reference validation.")
         else:
             draft = get_input(store, run, "documentation")
             result = local_review(discovery, draft, sources)
@@ -383,17 +417,30 @@ def _execute(store, task, agent=None):
             approved_dox = store.read(approval["key"])
             if digest(approved_dox) != approval.get("sha256"):
                 raise Conflict("The approved Doxygen source hash no longer matches the stored review.")
-            rendered = package(result, snapshot, approved_dox=approved_dox)
+            from .config import DATA
+            from .staging_lifecycle import staging
             bundle = base + "/documentation.zip"
-            store.put(bundle, rendered)
+            with staging(DATA) as (folder, bind):
+                bind(run["id"])
+                rendered = package(result, snapshot, approved_dox=approved_dox, output=folder / "release.zip")
+                bundle_sha = digest(rendered)
+                store.put(bundle, rendered)
             quality = result["quality"]
-            runtime = {"dox_review": {"approved_sha256": approval["sha256"],
+            runtime = {"bundle_sha256": bundle_sha, "dox_review": {"approved_sha256": approval["sha256"],
                                       "approved_by": approval["actor"], "doxygen_executed": True}}
             record("documentation.coverage", quality["coverage_percent"], unit="%")
             record("documentation.traceability", quality["verified_citations_percent"], unit="%")
             record("documentation.retention", quality["quality_score"], unit="%")
         else:
             analysis = get_input(store, run, "analysis")
+            from .repository_manifest import dependency_graph, with_processing
+            from .agent_validation import completeness_gate
+            if discovery.get("repository_manifest"):
+                analysis["dependency_graph"] = dependency_graph(discovery, analysis)
+                analysis["repository_manifest"] = with_processing(discovery["repository_manifest"], analysis)
+                analysis["completeness_gate"] = completeness_gate(discovery, analysis, analysis["repository_manifest"])
+                if analysis["completeness_gate"]["status"] == "BLOCKED":
+                    raise Conflict("Current relationship or validation conflicts block assembly.")
             provenance = {"run_id": run["id"], "revision": run["revision"], "source_name": run["source"]["name"],
                           "snapshot_files": run["source"]["files"], "runtime": run_agent_runtime(run),
                           "source_uploaded": run["source"]["uploaded"], "sme_status": "pending"}
@@ -412,7 +459,13 @@ def _execute(store, task, agent=None):
             result = assemble(project, discovery, author, evidence, sources, snapshot, provenance=provenance, analysis=analysis,
                               previous=previous)
             if analysis.get("completeness_gate"):
-                result["quality"]["repository_completeness"] = analysis["completeness_gate"]
+                readiness = dict(analysis["completeness_gate"])
+                readiness["A3"] = author.get("metrics", {}).get("validation", {})
+                if readiness["A3"].get("status") not in USABLE:
+                    raise Conflict("A3 validation required.")
+                if readiness["A3"]["status"] == "INCOMPLETE":
+                    readiness["publication_readiness"] = "PARTIAL_ONLY"
+                result["quality"]["repository_completeness"] = readiness
             result["quality"]["evidence_validation"] = run["artifacts"]["evidence"]["runtime"]
             result["quality"]["validation_profile"] = run.get("validation_profile", "existing")
             if run_agent_runtime(run) == "direct":
@@ -436,12 +489,17 @@ def _execute(store, task, agent=None):
         approval = run["approvals"].get("assembly")
         if not approval or approval["key"] != draft["key"]:
             raise Conflict("Current documentation version requires SME approval.")
-        archive = store.read(draft["bundle"])
+        gate = run["quality"].get("repository_completeness", {})
+        if (gate.get("publication_readiness") not in {"READY_WITH_LIMITATIONS", "PARTIAL_ONLY"}
+                or gate.get("A3", {}).get("status") not in USABLE or
+                gate["publication_readiness"] == "PARTIAL_ONLY" and not approval.get("accepted_partial")):
+            raise Conflict("Missing readiness assessment or partial approval.")
+        archive = source_data(store, draft["bundle"], draft.get("runtime", {}).get("bundle_sha256"))
         key = f'{task["project_id"]}/releases/{task["run_id"]}-v{draft["revision"]}.zip'
         store.put(key, archive)
         result = {"id": f'{task["run_id"]}-v{draft["revision"]}', "label": f'Version {draft["revision"]}',
                   "bundle": key, "sha256": digest(archive), "approved_by": approval["actor"],
-                  "approved_at": approval["time"], "published_at": timestamp(), "quality": run["quality"]}
+                  "accepted_partial": approval.get("accepted_partial", False), "approved_at": approval["time"], "published_at": timestamp(), "quality": run["quality"]}
     else:
         raise ValueError("Unknown workflow phase.")
     data_key = base + (f"/{agent}-data.json" if agent else "/artifact.json")
@@ -516,10 +574,17 @@ def execution_trace(store, project, run_id=None):
     return {"schema": "execution-trace/v1", "project_id": project["id"], "run_id": run["id"],
             "source_sha256": run["source"]["sha256"], "phases": phases,
             "independent_agent_runs": agent_reruns,
+            "stale_independent_runs": [row["id"] for row in agent_reruns if row["status"] == "RUNNING"
+                and (datetime.now(timezone.utc) - datetime.fromisoformat(row["started"])).total_seconds() > 14400],
             "privacy": "Structured execution metadata and evidence references only; no prompts, source text, or private reasoning."}
 
 
 def run_agent_independently(store, project_id, agent, reason, actor):
+    with download_scope(store, project_id):
+        return _independent(store, project_id, agent, reason, actor)
+
+
+def _independent(store, project_id, agent, reason, actor):
     """Run one registered agent against a completed discovery snapshot without advancing workflow state."""
     if agent not in {"A1", "A2", "A3"}:
         raise Conflict("Select one of the existing agents: A1, A2, or A3.")
@@ -552,7 +617,7 @@ def run_agent_independently(store, project_id, agent, reason, actor):
         if analysis.get("completeness_gate", {}).get("status") == "BLOCKED":
             raise Conflict("A3 cannot run because the persisted pre-A3 completeness gate is BLOCKED.")
         prior = [analysis.get("A1", {}), analysis.get("A2", {})]
-        if any(item.get("metrics", {}).get("validation", {}).get("status") != "PASSED" for item in prior):
+        if any(item.get("metrics", {}).get("validation", {}).get("status") not in USABLE for item in prior):
             raise Conflict("A3 requires A1 and A2 outputs with persisted passing structural validation.")
         gate_status = analysis.get("completeness_gate", {}).get("status")
         if gate_status and gate_status != "COMPLETE":
@@ -566,7 +631,7 @@ def run_agent_independently(store, project_id, agent, reason, actor):
     execution_id = uuid4().hex
     base = f'{project_id}/{run["id"]}/agent-reruns/{execution_id}'
     started = timestamp()
-    record = {"revision": run.get("revision"), "id": execution_id, "agent": agent, "status": "RUNNING", "reason": reason.strip(),
+    record = {"pipeline_signature": pipeline_code_signature(), "revision": run.get("revision"), "id": execution_id, "agent": agent, "status": "RUNNING", "reason": reason.strip(),
               "actor": actor, "started": started, "source_sha256": run["source"]["sha256"],
               "input_refs": {"discovery": run["artifacts"]["discovery"]["key"]}}
     if agent == "A3":
@@ -587,7 +652,7 @@ def run_agent_independently(store, project_id, agent, reason, actor):
         if cache_metrics:
             result.setdefault("metrics", {})["source_file_cache"] = cache_metrics
         validation = result.get("metrics", {}).get("validation", {})
-        if validation.get("status") != "PASSED":
+        if validation.get("status") not in USABLE:
             raise Conflict(f"{agent} output failed deterministic source-reference validation.")
         artifact_ref = base + f"/{agent}-data.json"
         store.put(artifact_ref, encode(result))
@@ -609,6 +674,8 @@ def run_agent_independently(store, project_id, agent, reason, actor):
         target = by_run(p, run["id"])
         for index in range(len(target.get("agent_reruns", [])) - 1, -1, -1):
             if target["agent_reruns"][index]["id"] == execution_id:
+                if target["agent_reruns"][index]["status"] != "RUNNING":
+                    raise Conflict("Independent execution was abandoned.")
                 target["agent_reruns"][index] = final
                 break
     store.edit(project_id, finish)
@@ -668,7 +735,7 @@ def commit(store, task, output=None, error=None):
 
 def command(store, project_id, run_id, action, phase, feedback, actor, expected_revision, expected_phase, command_id,
             routing="manual", review=None, feedback_ids=None, section=None, preservation_key=None,
-            dox_key=None, dox_sha256=None):
+            dox_key=None, dox_sha256=None, accept_partial=False, execution_id=None):
     route = {}
     if feedback_ids:
         if action not in {"rerun", "request_changes"}:
@@ -715,7 +782,40 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
         if run["revision"] != expected_revision or active != expected_phase:
             raise Conflict("Run changed. Reload and review the current version.")
         status = run["status"]
-        if action == "record_feedback":
+        active_jobs = [job for job in run.get("agent_reruns", []) if job["status"] == "RUNNING"]
+        if action == "abandon":
+            job = next((job for job in active_jobs if job["id"] == execution_id), None)
+            if not job or not feedback.strip():
+                raise Conflict("Select a running execution and provide an abandonment reason.")
+            job.update(status="ABANDONED", completed=timestamp(), abandoned_by=actor, abandonment_reason=feedback)
+            route["execution_id"] = execution_id
+        elif active_jobs:
+            raise Conflict("Wait for the independent execution or abandon it explicitly.")
+        elif action == "promote":
+            check_run_runtime(run)
+            job = next((j for j in run.get("agent_reruns", []) if j["id"] == execution_id), None)
+            if (status not in {"awaiting_review", "awaiting_dox_review", "rejected", "failed"}
+                    or not job or job["status"] != "SUCCEEDED" or job.get("revision") != run["revision"]
+                    or job["source_sha256"] != run["source"]["sha256"]
+                    or job.get("pipeline_signature") != pipeline_code_signature()
+                    or job.get("validation", {}).get("status") not in USABLE
+                    or job["input_refs"]["discovery"] != run["artifacts"]["discovery"]["key"]
+                    or "analysis" not in run["artifacts"]):
+                raise Conflict("Promotion requires a validated current execution and an unpublished draft.")
+            role = job["agent"]
+            if role == "A3" and any(k in job["input_refs"] for k in ("A1", "A2")):
+                raise Conflict("Promote the analyst changes first so A3 uses the approved analysis revision.")
+            target = "documentation" if role == "A3" else "analysis"
+            run["promoted"] = {role: job["artifact_ref"]}
+            for name in PHASES[PHASES.index(target):]:
+                for collection in ("artifacts", "approvals", "feedback"):
+                    run[collection].pop(name, None)
+            for field in ("dox_approval", "assembly_stage", "documentation_rework"):
+                run.pop(field, None)
+            run.update(phase=PHASES.index(target), revision=run["revision"]+1, attempt=0,
+                       quality={}, status="queued", error=None, finished=None)
+            route.update(execution_id=execution_id, superseded_revision=expected_revision, agent=role)
+        elif action == "record_feedback":
             if not isinstance(review, dict) or not review.get("draft_revision") or not review.get("items"):
                 raise Conflict("A draft revision and structured feedback items are required.")
             draft = run["artifacts"].get("assembly")
@@ -760,7 +860,11 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
                 draft = run["artifacts"][active]
                 if active == "assembly":
                     approval_ready(run, draft)
-                run["approvals"][active] = {"key": draft["key"], "actor": actor, "time": timestamp()}
+                    gate = run["quality"].get("repository_completeness", {})
+                    if gate.get("publication_readiness") == "PARTIAL_ONLY" and not accept_partial:
+                        raise Conflict("Partial release requires explicit approval with --accept-partial.")
+                    route["accepted_partial"] = bool(accept_partial)
+                run["approvals"][active] = {"accepted_partial": accept_partial, "key": draft["key"], "actor": actor, "time": timestamp()}
                 run["phase"] += 1
                 run["status"] = "awaiting_publication" if active == "assembly" else "queued"
         elif action == "record_rejection":
@@ -788,6 +892,7 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
             if action in {"request_changes", "reject"} and not feedback.strip():
                 raise Conflict("Enter review feedback.")
             start = PHASES.index(target)
+            run.pop("promoted", None)
             affected = PHASES[start:]
             if section:
                 from .agents import TITLES

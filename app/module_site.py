@@ -1790,6 +1790,9 @@ def render_doxygen(site, root, doxygen, dot, assets, *, prepare_only=False, appr
         title = re.sub(r"^(\d+)\.(?= )", r"\1\\.", title)
         heading = f"@mainpage {title}" if page.key == "index" else f"@page {page.key} {title}"
         lines = ["/**", heading, ""]
+        if page.key == "index" and getattr(site, "readiness", None):
+            label = "Partial documentation" if site.readiness == "PARTIAL_ONLY" else "Operationally complete with limitations"
+            lines.extend([f"@note {label}. Semantic accuracy requires review. See pre-a3-completeness.json.", ""])
         for key, title, body, level in page.sections:
             command = "section" if level == 1 else "subsection"
             safe_body = body.replace("*/", "*&#47;").replace("@", "&#64;").replace("\\", "&#92;")
@@ -1865,7 +1868,7 @@ WARN_IF_UNDOCUMENTED = NO
                 "dox_bytes": dox_bytes, "dox_relative_path": "doxygen-input/documentation.dox"}
     run_renderer([doxygen, "Doxyfile"], root)
     html = root / "site"
-    assets.update({file.relative_to(html).as_posix(): file.read_bytes() for file in html.rglob("*") if file.is_file()})
+    assets.update((file.relative_to(html).as_posix(), file.read_bytes()) for file in html.rglob("*") if file.is_file())
     assets.update({f"doxygen-input/{file.name}": file.read_bytes() for file in staging.glob("*.dox")})
     site_model = {"schema": CONTRACT["schema"], "entry": "index.html", "application_title": site.application_name,
         "modules": [{**row, "operations": site.operations_by_module[row["id"]]} for row in site.modules],

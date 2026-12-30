@@ -16,6 +16,10 @@ def validate_agent_output(agent, result, discovery, sources=None, prior=()):
     known = {row["id"]: row for row in discovery.get("facts", [])}
     inventory = {row["path"]: row for row in discovery.get("inventory", [])}
     seen, identifiers, covered, cited = set(), {}, set(), set()
+    from collections import defaultdict
+    findings = defaultdict(set)
+    bindings = defaultdict(set)
+    reviewed = set()
     for field in ("claims", "dependencies", "source_edges"):
         rows = result.get(field, [])
         if not isinstance(rows, list):
@@ -54,8 +58,35 @@ def validate_agent_output(agent, result, discovery, sources=None, prior=()):
                 if field != "claims" and key == refs[0] and (row.get("path", path) != path or
                         not isinstance(row.get("start", start), int) or not start <= row.get("start", start) <= end):
                     errors.append(f"{label} relationship source mismatch")
+                if field == "claims":
+                    locations = (row.get("detail") or {}).get("evidence_locations", [])
+                    direct = [loc for loc in locations if loc.get("evidence_id") == key]
+                    if any(not start <= loc["start"] <= loc["end"] <= end for loc in direct):
+                        errors.append(f"{label} invalid direct coordinates")
+                    if locations and not any(loc.get("role") in {"direct", "declaration"} for loc in direct):
+                        continue
+                    if row.get("certainty") == "unresolved":
+                        continue
+                    findings[path].add(row["section"])
+                    reviewed.add((row["section"], key))
+                elif key == refs[0]:
+                    findings[path].add("dependencies")
+                    if row.get("resolved"):
+                        bindings[path, row.get("category"), row.get("target")].add(row["resolved"])
                 covered.add(path)
                 cited.add(key)
+    if any(len(values) > 1 for values in bindings.values()):
+        errors.append("Conflicting dependency targets")
+    obligations = []
+    accepts = {"calls": {"dependencies", "batch"}, "database": {"database", "structures", "dependencies"},
+               "structure": {"structures", "interfaces"}, "interfaces": {"interfaces", "dependencies"}}
+    for component in discovery.get("repository_manifest", {}).get("inventory", []):
+        for duty in component.get("responsibilities", {}).get(agent, []):
+            path = component["path"]
+            evidence = findings[path]
+            met = bool(evidence) if duty in {"interpretation", "classification"} else bool(
+                evidence & accepts.get(duty, {duty}))
+            obligations.append({"path": path, "required": duty, "status": "CITED_UNVERIFIED" if met else "UNRESOLVED"})
     expected = {r["path"] for r in discovery.get("repository_manifest", {}).get("inventory", [])
                 if r.get("analysis_eligible") and (agent == "A3" or r.get("primary_agent") == agent)}
     required = set()
@@ -71,7 +102,7 @@ def validate_agent_output(agent, result, discovery, sources=None, prior=()):
     missing_sections = sorted(required - {row.get("section") for row in claims if isinstance(row, dict)
                                          and isinstance(row.get("section"), str)})
     lost = [row.get("id") for output in prior for row in output["claims"]
-            if not cited.intersection(row["evidence"])]
+            if not any((row["section"], key) in reviewed for key in row["evidence"])]
     if lost or missing_sections:
         warnings.append("Missing sections or upstream evidence require review")
     if expected - covered:
@@ -87,7 +118,18 @@ def validate_agent_output(agent, result, discovery, sources=None, prior=()):
         warnings.append("one or more expected source evidence spans were not submitted successfully")
     sections = sorted({row.get("section") for row in claims
                        if isinstance(row, dict) and isinstance(row.get("section"), str)}) if isinstance(result, dict) else []
-    return {"agent": agent, "status": "FAILED" if errors else "PASSED", "errors": errors,
+    incomplete = bool(missing_sections or lost or expected - covered or any(
+        item["status"] == "UNRESOLVED" for item in obligations))
+    dimensions = {"schema": "FAILED" if any("list" in e or "lacks" in e for e in errors) else "PASSED",
+                  "references": "FAILED" if any("evidence" in e or "range" in e or "coordinates" in e for e in errors) else "PASSED",
+                  "mandatory_content": "INCOMPLETE" if missing_sections else "PASSED" if required else "NOT_APPLICABLE",
+                  "component_coverage": "INCOMPLETE" if incomplete else "PASSED" if obligations else "NOT_APPLICABLE",
+                  "dependencies": "FAILED" if any("relationship" in e or "dependency" in e for e in errors) else "UNVERIFIED" if bindings else "NOT_APPLICABLE",
+                  "preservation": "INCOMPLETE" if lost else "PASSED" if prior else "NOT_APPLICABLE",
+                  "claim_support": "UNVERIFIED" if claims else "NOT_APPLICABLE", "semantic_assurance": "UNVERIFIED"}
+    return {"agent": agent, "status": "FAILED" if errors else "INCOMPLETE" if incomplete else
+            "PASSED_WITH_LIMITATIONS" if claims or warnings else "PASSED", "errors": errors,
+            "dimensions": dimensions, "obligations": obligations,
             "warnings": warnings, "claims_checked": len(claims), "missing_components": sorted(expected - covered), "semantic_accuracy": "UNVERIFIED",
             "missing_sections": missing_sections, "uncited_upstream_claims": lost,
             "sections_present": sections,
@@ -110,7 +152,7 @@ def completeness_gate(discovery, analysis, manifest=None):
                    for name, item in roles.items()}
     processing = {name: item.get("metrics", {}).get("source_processing", {}).get("summary") for name, item in roles.items()}
     from .repository_manifest import dependency_graph
-    edges = discovery.get("dependency_graph", {}).get("edges")
+    edges = analysis.get("dependency_graph", discovery.get("dependency_graph", {})).get("edges")
     if edges is None:
         edges = dependency_graph(discovery)["edges"]
     dep_resolved = sum(bool(edge.get("target_is_export_member")) for edge in edges)
@@ -119,7 +161,7 @@ def completeness_gate(discovery, analysis, manifest=None):
     for name, item in roles.items():
         rows = item.get("metrics", {}).get("source_processing", {}).get("files", [])
         owner_paths = {row["path"] for row in manifest.get("inventory", [])
-                       if row.get("entry_type") == "file" and row.get("primary_agent") == name
+                       if row.get("entry_type") == "file" and name in row.get("responsibilities", [row.get("primary_agent")])
                        and row.get("analysis_eligible")}
         applicable = [row for row in rows if row.get("path") in owner_paths
                       and row.get("status") not in {"skipped_by_role", "no_extractable_evidence_spans"}]
@@ -145,19 +187,41 @@ def completeness_gate(discovery, analysis, manifest=None):
                           "unverified_components": sorted(owner_paths),
                           "missing_citations": sorted(owner_paths - cited_paths),
                           "measure": "source files cited by at least one accepted agent finding; not semantic completeness"}
-    failures = [role for role, status in validations.items() if status != "PASSED"]
-    evidence_incomplete = [role for role, report in processing.items()
-                           if report is not None and not report.get("complete", False)]
-    semantic_files_cited = all(
-        report.get("coverage_percent") in {None, 100.0} for report in semantic.values())
-    if not inventory_complete or failures:
-        status = "BLOCKED"
-    elif evidence_incomplete:
-        status = "INCOMPLETE"
+    failures = [role for role, state in validations.items() if state not in USABLE]
+    obligations = {role: item.get("metrics", {}).get("validation", {}).get("obligations", [])
+                   for role, item in roles.items()}
+    required_files = [row for row in manifest.get("inventory", []) if row.get("analysis_eligible")]
+    missing_owner = [row["path"] for row in required_files if not row.get("responsibilities")]
+    accounted = {(role, item["path"], item["required"]) for role, items in obligations.items()
+                 for item in items if item.get("status") == "CITED_UNVERIFIED"}
+    outstanding_duties = [{"agent": role, "path": row["path"], "required": duty}
+                          for row in required_files for role, duties in row.get("responsibilities", {}).items()
+                          for duty in duties if (role, row["path"], duty) not in accounted]
+    outstanding = []
+    for role, report in processing.items():
+        if report is None:
+            continue
+        outcomes = {span["evidence_id"]: span["status"]
+                    for row in roles[role]["metrics"]["source_processing"]["files"]
+                    for span in row.get("evidence_span_status", [])}
+        outstanding.extend((role, span["id"]) for row in required_files if role in row.get("responsibilities", {})
+                           for span in row["evidence_spans"] if outcomes.get(span["id"]) not in
+                           {"PROCESSED", "PROCESSED_FROM_CACHE"})
+    semantic_files_cited = all(r["coverage_percent"] in {None, 100.0} for r in semantic.values())
+    if failures or not inventory_complete or missing_owner or any(edge.get("conflict") for edge in edges):
+        status, readiness = "BLOCKED", "BLOCKED"
+    elif outstanding or any(r is not None and not r.get("complete") for r in processing.values()):
+        status, readiness = "INCOMPLETE", "PARTIAL_ONLY"
+    elif (outstanding_duties or "INCOMPLETE" in validations.values() or any(r is None for r in processing.values())
+          or manifest["summary"]["files_unresolved"] or manifest["summary"].get("files_unresolved_disposition")
+          or any(e["classification"] in {"unresolved", "ambiguous", "dynamic"} for e in edges)):
+        status, readiness = "PARTIAL", "PARTIAL_ONLY"
     else:
-        status = "PARTIAL"  # Semantic verification is unavailable.
+        status, readiness = "COMPLETE", "READY_WITH_LIMITATIONS"
     return {"schema": "pre-a3-completeness/v1", "status": status,
-            "documentation_readiness": "BLOCKED" if status == "BLOCKED" else "PARTIAL_ONLY",
+            "documentation_readiness": readiness, "missing_owners": missing_owner, "outstanding_spans": outstanding,
+            "responsibilities": obligations, "outstanding_responsibilities": outstanding_duties,
+            "publication_readiness": readiness,
             "semantic_accuracy": "UNVERIFIED",
             "unresolved_dispositions": [row["path"] for row in manifest.get("inventory", [])
                                         if row.get("disposition") == "UNRESOLVED"],
@@ -175,3 +239,6 @@ def completeness_gate(discovery, analysis, manifest=None):
                          for role in failures],
             "limitations": ["Structural validation does not certify semantic correctness.",
                             "Unresolved dependencies remain explicit and require source or SME resolution."]}
+
+
+USABLE = {"PASSED", "PASSED_WITH_LIMITATIONS", "INCOMPLETE"}

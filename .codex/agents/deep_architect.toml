@@ -1,0 +1,4 @@
+model = "gpt-6.3-astra"
+model_reasoning_effort = "high"
+sandbox_mode = "workspace-write"
+developer_instructions = "Solve complex multi-file architectural problems, semantic recovery bugs, and completeness-gate issues thoroughly."
