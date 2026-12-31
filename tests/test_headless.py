@@ -1,5 +1,6 @@
 import json
 import shutil
+from argparse import Namespace
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -11,6 +12,7 @@ from app.discovery import discover, unpack
 from app.intake import snapshot
 from app.source_evidence import SourceEvidence
 from app.store import LocalStore, digest
+from app.workflow import add_source, new_project
 
 BENCHMARK = Path(__file__).resolve().parent / "fixtures" / "AS400_CLMAPP_Synthetic_Source.zip"
 
@@ -30,6 +32,62 @@ def test_mapped_snapshot_preserves_members_and_remains_immutable(tmp_path):
     (root / "CLMAPP/README.md").write_text("Changed staging file.", encoding="utf-8")
     assert digest(snapshot(root)[1]) != digest(mapped[1])
     assert len(discover(mapped[1])["inventory"]) == 102
+
+
+def test_repeated_mapped_source_reuses_persistent_snapshot(tmp_path):
+    root = tmp_path / "staged"
+    root.mkdir()
+    member = root / "README.md"
+    member.write_bytes(b"Original source.\n")
+    store = LocalStore(tmp_path / "store")
+    project = new_project("Example", "Snapshot reuse", "tester")
+    store.create(project)
+
+    sources = []
+    for _ in range(3):
+        name, data, origin = snapshot(root)
+        sources.append(add_source(store, project["id"], name, data, origin, "tester")["source"])
+
+    assert len({source["sha256"] for source in sources}) == 1
+    assert len({source["key"] for source in sources}) == 1
+    source_dir = store.root / "blobs" / project["id"] / "sources"
+    assert len(list(source_dir.glob("*.zip"))) == 1
+
+    previous = store.read(sources[0]["key"])
+    member.write_bytes(b"Updated source.\n")
+    name, data, origin = snapshot(root)
+    changed = add_source(store, project["id"], name, data, origin, "tester")["source"]
+
+    assert changed["sha256"] != sources[0]["sha256"]
+    assert changed["key"] != sources[0]["key"]
+    assert len(list(source_dir.glob("*.zip"))) == 2
+    assert store.read(sources[0]["key"]) == previous
+    assert unpack(store.read(changed["key"]))["README.md"] == b"Updated source.\n"
+
+
+def test_start_rejects_superseded_source_metadata_for_identical_bytes(tmp_path, monkeypatch):
+    store = LocalStore(tmp_path / "store")
+    project = new_project("Example", "Concurrent ingestion", "first")
+    store.create(project)
+    project_id = project["id"]
+    args = Namespace(project=project_id, source=BENCHMARK, allow_partial=False)
+
+    def interleave(store, project_id, name, data, origin, actor):
+        first = add_source(store, project_id, name, data, origin, actor)
+        second = add_source(store, project_id, "replacement.zip", data, origin, "second")
+        assert first["source"]["key"] == second["source"]["key"]
+        return first
+
+    monkeypatch.setattr(cli, "add_source", interleave)
+    with pytest.raises(cli.Conflict, match="source record was superseded"):
+        cli.start(store, args, "first")
+
+    saved = store.get(project_id)
+    assert saved["runs"] == []
+    replacement = saved["source"]
+    assert (replacement["name"], replacement["uploaded_by"]) == ("replacement.zip", "second")
+    started = cli.add_run(store, project_id, [], "second", expected_source=replacement)
+    assert cli.current(started)["source"] == replacement
 
 
 def test_contexts_group_dependencies_and_consolidate_a3_once():

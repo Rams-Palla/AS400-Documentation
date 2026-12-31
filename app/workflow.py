@@ -53,7 +53,7 @@ def add_source(store, project_id, file_name, data, origin, actor):
     sha = digest(data)
     key = f"{project_id}/sources/{sha}.zip"
     store.put(key, data)
-    source = {"name": file_name, "key": key, "sha256": sha, "origin": origin, "bytes": data_size(data),
+    source = {"ingestion_id": uuid4().hex, "name": file_name, "key": key, "sha256": sha, "origin": origin, "bytes": data_size(data),
               "files": len(contents), "uploaded": timestamp(), "uploaded_by": actor}
     def apply(p):
         if current(p) and current(p)["status"] not in {"published", "cancelled", "failed"}:
@@ -62,14 +62,17 @@ def add_source(store, project_id, file_name, data, origin, actor):
     return store.edit(project_id, apply)
 
 
-def add_run(store, project_id, gates, actor, source_sha=None, allow_partial=False):
+def add_run(store, project_id, gates, actor, source_sha=None, allow_partial=False, *, expected_source=None):
     gates = list(dict.fromkeys([*gates, *DEFAULT_GATES]))
     model_config = {"direct_model": direct_settings()} if MODE == "local" and AGENT_RUNTIME == "direct" else {}
     def change(p):
         if not p["source"]:
             raise Conflict("Add an approved source archive first.")
-        if source_sha is not None and source_sha != p["source"]["sha256"]:
+        if ((source_sha is not None and source_sha != p["source"]["sha256"])
+                or (expected_source is not None and expected_source["sha256"] != p["source"]["sha256"])):
             raise Conflict("The source snapshot changed before the run was created. Retry using the intended source.")
+        if expected_source is not None and expected_source != p["source"]:
+            raise Conflict("The source record was superseded before the run was created. Retry using the intended source.")
         if current(p) and current(p)["status"] not in {"published", "cancelled", "failed", "dispatch_failed"}:
             raise Conflict("An execution is already active.")
         run = {"id": uuid4().hex, "created": timestamp(), "finished": None, "status": "queued",

@@ -468,3 +468,56 @@ def test_component_reuse_across_snapshots(model_wire, tmp_path):
     assert reused.get("component_cache_hits") == 1 and reused["requests"] == 0
     _, refreshed = analyze("LAST", second, "Describe the return condition.")
     assert refreshed["requests"] == 1
+
+@pytest.mark.parametrize("repaired", [True, False])
+def test_a3_invalid_ranges_retry_and_cache(model_wire, monkeypatch, tmp_path, repaired):
+    from types import SimpleNamespace
+    from app.agent_validation import validate_agent_output
+    ref = {"id": "S1", "path": "A", "start": 10, "end": 12}
+    source = SimpleNamespace(archive_sha256="abc", policy_signature="policy", resolve={"S1": ref}.get)
+    ctx = agents.AgentContext(evidence=[ref], claims=[], feedback="", sections=["overview", "inventory"])
+    attempts = []
+
+    async def invoke(agent, payload, **kwargs):
+        attempts.append(payload)
+        end = 12 if repaired and len(attempts) > 1 else 13
+        claim = {"section": "overview", "text": "Review", "certainty": "observed", "evidence": ["S1"]}
+        invalid = {**claim, "text": "Check", "detail": {"kind": "control logic", "evidence_locations": [
+            {"evidence_id": "S1", "start": 10, "end": end, "role": "direct"}]}}
+        return direct.InvocationResult(role="A3", model="gpt-5-mini", input_tokens=1, output_tokens=1,
+            data={"claims": [claim, {**claim, "section": "inventory"}, invalid], "gaps": []})
+
+    monkeypatch.setattr(direct.DirectAgent, "invoke", invoke)
+    cache = (LocalStore(tmp_path), "responses")
+    def run():
+        return asyncio.run(agents.remote_analysis("A3", [ctx], cache, source, lane_rate=10000000))
+    outputs, metrics, _ = run()
+    assert metrics["requests"] == 2 and "absolute source lines" in attempts[1]["feedback"]
+    doc = outputs[0]
+    assert len(doc["claims"]) == (3 if repaired else 2)
+    validation = validate_agent_output("A3", doc, {"inventory": [{"path": "A", "line_count": 15}]}, source)
+    if repaired:
+        assert run()[1]["requests"] == 0
+        key = metrics["execution_events"][0]["input"]
+        assert key["evidence_count"] == 1
+        for path in tmp_path.rglob("*.json"):
+            saved = json.loads(path.read_bytes())
+            saved["claims"][-1]["detail"]["evidence_locations"][0]["end"] = 20
+            path.write_text(json.dumps(saved))
+        assert run()[1]["requests"] == 1
+        assert run()[1]["requests"] == 0
+    else:
+        assert validation["status"] == "INCOMPLETE" and doc["gaps"]
+        assert not list(tmp_path.rglob("*.json"))
+
+
+def test_a3_single_batch_timeout_is_bounded(model_wire, monkeypatch):
+    attempts = []
+    async def invoke(*args, **kwargs):
+        attempts.append(1)
+        raise agents.ModelInvocationTimeout("timed out")
+    monkeypatch.setattr(direct.DirectAgent, "invoke", invoke)
+    ctx = agents.AgentContext(evidence=[], claims=[], feedback="", sections=["overview"])
+    with pytest.raises(agents.DirectModelError, match="timed out"):
+        asyncio.run(agents.remote_analysis("A3", [ctx], lane_rate=10000000))
+    assert len(attempts) == 2

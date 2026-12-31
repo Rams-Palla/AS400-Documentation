@@ -8,7 +8,7 @@ import subprocess
 from collections import Counter, defaultdict
 from collections.abc import Mapping, MutableMapping
 from functools import lru_cache
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -25,10 +25,23 @@ from .discovery import DDS, PROGRAMS
 from .maintenance import build_reference, compare_signatures
 from .manual import (consolidate_risks, evidence_status, inventory_status, quality_gates, reconcile_edges, redact_lines, redact_record,
                      redact_text, risk_register, source_references, stable_id, verdicts_for)
+from .staging_lifecycle import lease
 from .store import digest, encode
 
 
 PACKAGE_ROOT = None
+
+
+@contextmanager
+def _try_package_lease(path):
+    # Keep the sibling marker across replacements so every contender locks the same file.
+    with path.with_suffix(".lease").open("a+b") as stream, ExitStack() as stack:
+        try:
+            stack.enter_context(lease(stream))
+        except (PermissionError, BlockingIOError):
+            yield False
+        else:
+            yield True
 
 
 def cleanup_package_work(active_run_ids=()):
@@ -38,15 +51,16 @@ def cleanup_package_work(active_run_ids=()):
         return
     active = set(active_run_ids)
     for path in root.iterdir():
-        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-            continue
         match = re.fullmatch(r"run-([A-Za-z0-9_-]+)-revision-\d+", path.name)
         if not match or match.group(1) in active:
             continue
-        if path.is_dir():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
+        with _try_package_lease(path) as acquired:
+            if not acquired or path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                continue
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -57,13 +71,16 @@ def _package_workdir(run_id=None, revision=None):
     token = re.sub(r"[^A-Za-z0-9_-]", "_", str(run_id or "unassigned"))[:80]
     version = int(revision or 0)
     path = root / f"run-{token}-revision-{version}"
-    if path.exists():
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
-    path.mkdir()
-    yield path
+    with _try_package_lease(path) as acquired:
+        if not acquired:
+            raise RuntimeError(f"Renderer workspace is already in use: {path.name}")
+        if path.exists():
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        path.mkdir()
+        yield path
 
 
 def assemble(project, discovery, author, review, sources=None, snapshot=None, *, provenance=None, analysis=None, previous=None):

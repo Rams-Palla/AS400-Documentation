@@ -118,7 +118,11 @@ def validate_agent_output(agent, result, discovery, sources=None, prior=()):
         warnings.append("one or more expected source evidence spans were not submitted successfully")
     sections = sorted({row.get("section") for row in claims
                        if isinstance(row, dict) and isinstance(row.get("section"), str)}) if isinstance(result, dict) else []
-    incomplete = bool(missing_sections or lost or expected - covered or any(
+    citation_gaps = isinstance(result.get("gaps"), list) and any(
+        isinstance(gap, str) and gap.startswith("A3 citation review required") for gap in result["gaps"])
+    if citation_gaps:
+        warnings.append("Invalid source locations excluded during A3 generation require review.")
+    incomplete = bool(citation_gaps or missing_sections or lost or expected - covered or any(
         item["status"] == "UNRESOLVED" for item in obligations))
     dimensions = {"schema": "FAILED" if any("list" in e or "lacks" in e for e in errors) else "PASSED",
                   "references": "FAILED" if any("evidence" in e or "range" in e or "coordinates" in e for e in errors) else "PASSED",

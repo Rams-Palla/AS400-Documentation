@@ -1,5 +1,7 @@
 """Stream a remote source directory over OpenSSH and validate it locally."""
 import logging
+import json
+import os
 from threading import Timer
 from tempfile import TemporaryFile
 import time
@@ -8,12 +10,32 @@ import shlex
 import shutil
 import subprocess
 import tarfile
-from pathlib import Path
 from pathlib import PurePosixPath
-from tempfile import TemporaryDirectory
+from sys import platform
+from tempfile import TemporaryDirectory  # Kept for the existing SSH handoff test hook.
 
 from .config import MAX_FILES, MAX_EXPANDED, SSH_TIMEOUT, EXTRACT_TIMEOUT, MIN_FREE
 from .intake import staged_files
+from .staging_lifecycle import SSH_REGISTRY, staging
+
+
+def remote_tar_command(remote):
+    """Apply optional exclusions at the source root before bytes enter SSH."""
+    raw = os.getenv("SOURCE_SSH_EXCLUDE_ROOT", "[]")
+    try:
+        patterns = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("SOURCE_SSH_EXCLUDE_ROOT must be a JSON list of top-level name patterns.") from exc
+    if not isinstance(patterns, list) or any(
+        not isinstance(pattern, str) or not pattern or "/" in pattern or "\\" in pattern
+        or any(ord(char) < 32 for char in pattern)
+        for pattern in patterns
+    ):
+        raise ValueError("SOURCE_SSH_EXCLUDE_ROOT entries must be top-level name patterns.")
+    quoted = shlex.quote(remote)
+    options = "".join(" --exclude=" + shlex.quote("./" + pattern) for pattern in patterns)
+    return (f"command -v tar >/dev/null || exit 127; "
+            f"test -r {quoted} && test -x {quoted} || exit 126; exec tar -C {quoted}{options} -cf - .")
 
 
 def stage(host, user, port, remote, destination, identity, known_hosts):
@@ -32,15 +54,38 @@ def stage(host, user, port, remote, destination, identity, known_hosts):
     if not tool:
         raise ValueError("OpenSSH ssh is required on the operator machine.")
     destination = destination.absolute()
-    with TemporaryDirectory(dir=destination.parent, prefix=".as400-stage-") as folder:
-        workspace = Path(folder)
+    parent = destination.parent.resolve(strict=True)
+    registry = parent / SSH_REGISTRY
+    if any(part.rstrip(" .").casefold() == SSH_REGISTRY for part in (*parent.parts, destination.name)):
+        raise ValueError("Choose a staging destination outside the SSH staging registry.")
+
+    def publish(source):
+        # Windows rename already rejects an existing directory, even an empty one.
+        if platform == "win32":
+            source.rename(destination)
+            return
+
+        import ctypes
+        import errno
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        paths = os.fsencode(source), os.fsencode(destination)
+        if platform == "linux" and hasattr(libc, "renameat2"):
+            result = libc.renameat2(-100, paths[0], -100, paths[1], 1)  # AT_FDCWD, RENAME_NOREPLACE
+        elif platform == "darwin" and hasattr(libc, "renamex_np"):
+            result = libc.renamex_np(*paths, 4)  # RENAME_EXCL
+        else:
+            raise OSError(errno.ENOTSUP, "Exclusive directory rename unavailable")
+        if result:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(destination))
+
+    with staging(parent, registry_root=registry) as (workspace, _bind):
         shutil.copyfile(known_hosts, workspace / "pinned_hosts")
         (workspace / "ssh-config").touch()
         payload = workspace / "payload"
         payload.mkdir()
-        quoted = shlex.quote(remote)
-        remote_command = (f"command -v tar >/dev/null || exit 127; "
-                          f"test -r {quoted} && test -x {quoted} || exit 126; exec tar -C {quoted} -cf - .")
+        remote_command = remote_tar_command(remote)
         args = [tool, "-F", "ssh-config", "-p", str(port), "-i", str(identity),
                 "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes",
                 "-o", "UserKnownHostsFile=pinned_hosts", "-o", "GlobalKnownHostsFile=none",
@@ -56,10 +101,12 @@ def stage(host, user, port, remote, destination, identity, known_hosts):
         if destination.exists() or destination.is_symlink():
             raise ValueError("The destination already exists.")
         try:
-            payload.rename(destination)
+            publish(payload)
         except PermissionError:
             # Windows may deny moving a directory out of a temporary staging root.
-            shutil.copytree(payload, destination)
+            with staging(parent, registry_root=registry) as (candidate, _bind):
+                shutil.copytree(payload, candidate, dirs_exist_ok=True)
+                publish(candidate)
     return destination
 
 

@@ -122,7 +122,7 @@ def start(store, args, actor):
     with staging(DATA) as (workspace, bind):
         name, data, origin = snapshot(args.source, workspace=workspace)
         staged = add_source(store, project_id, name, data, origin, actor)
-        project = add_run(store, project_id, [], actor, source_sha=staged["source"]["sha256"], allow_partial=args.allow_partial)
+        project = add_run(store, project_id, [], actor, expected_source=staged["source"], allow_partial=args.allow_partial)
         bind(current(project)["id"])
         if hasattr(args, "bind_remote"):
             args.bind_remote(current(project)["id"])

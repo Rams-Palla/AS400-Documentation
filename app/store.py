@@ -117,19 +117,22 @@ class LocalStore:
 
     def put(self, key, data):
         path = self.root / "blobs" / key
+        if path.exists():
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if not path.exists():
-                tmp = path.with_name(uuid4().hex + ".tmp")
-                try:
-                    if isinstance(data, Path):
-                        shutil.copyfile(data, tmp)
-                    else:
-                        tmp.write_bytes(data)
+        tmp = path.with_name(uuid4().hex + ".tmp")
+        tmp.touch(exist_ok=False)
+        try:
+            if isinstance(data, Path):
+                shutil.copyfile(data, tmp)
+            else:
+                tmp.write_bytes(data)
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if not path.exists():
                     os.replace(tmp, path)
-                finally:
-                    tmp.unlink(missing_ok=True)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def read(self, key):
         try:

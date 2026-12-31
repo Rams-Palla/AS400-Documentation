@@ -335,6 +335,21 @@ def batches(items, limit):
         yield group
 
 
+def invalid_citations(claims, context, sources):
+    """Return claim indexes with locations outside the cited source span."""
+    supplied = {ref["id"]: ref for ref in context.evidence}
+    invalid = set()
+    for index, claim in enumerate(claims):
+        for loc in (claim.get("detail") or {}).get("evidence_locations", []):
+            key = loc["evidence_id"]
+            ref = (sources.resolve(key) if sources is not None else None) or supplied.get(key)
+            if (key not in claim["evidence"] or not ref or "start" not in ref
+                    or not ref["start"] <= loc["start"] <= loc["end"] <= ref.get("end", ref["start"])):
+                invalid.add(index)
+                break
+    return invalid
+
+
 async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_rate=None, allow_partial=False):
     from .operation_model import CanonicalSynthesis, SCOPE
     from .workflow_narratives import NARRATIVE_INSTRUCTIONS, NARRATIVE_SCOPE, NarrativeOutput
@@ -357,6 +372,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
     outputs = []
     pending = deque()
     work = enumerate(contexts, 1)
+    timed_out = set()
+    correction_keys = {}
     async with AsyncExitStack() as resources:
         agent = None
         while (item := pending.popleft() if pending else next(work, None)) is not None:
@@ -416,6 +433,21 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                         totals["component_cache_hits"] = totals.get("component_cache_hits", 0) + 1
                     else:
                         cached = schema.model_validate_json(store.read(key)).model_dump()
+                    if agent_id == "A3" and invalid_citations(cached.get("claims", []), context, sources):
+                        totals["execution_events"].append({**activity, "status": "invalid_cached_citations"})
+                        # Both stores are immutable. Keep the original for audit and
+                        # bind its replacement to the exact rejected response.
+                        key = f"{folder}/A3/{digest(encode([fingerprint, cached, 'citation-repair']))}.json"
+                        cached = None
+                        if store.exists(key):
+                            replacement = schema.model_validate_json(store.read(key)).model_dump()
+                            if not invalid_citations(replacement.get("claims", []), context, sources):
+                                cached = replacement
+                else:
+                    cached = None
+                if cached is not None:
+                    if batch_number in correction_keys:
+                        store.put(correction_keys.pop(batch_number), encode(cached))
                     output_refs = sorted({evidence_id for claim in cached.get("claims", [])
                                           for evidence_id in claim.get("evidence", [])})
                     totals["execution_events"].append({**activity, "status": "response_cache_hit",
@@ -476,6 +508,11 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                     report("batch_split", **batch)
                     record("agent.split_batches", 1, {"agent": agent_id}, kind="counter")
                     continue
+                if isinstance(exc, ModelInvocationTimeout) and agent_id == "A3" and batch_number not in timed_out:
+                    timed_out.add(batch_number)
+                    pending.appendleft((batch_number, context))
+                    totals["execution_events"].append({**activity, "status": "timeout_retry"})
+                    continue
                 if allow_partial and isinstance(exc, (StructuredOutputError, ModelInvocationTimeout)):
                     totals["unresolved_batches"] = totals.get("unresolved_batches", 0) + 1
                     totals["execution_events"].append({**activity, "status": "unresolved",
@@ -515,15 +552,28 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             current = {item["id"] for item in context.evidence} | set(result.source_reads)
             accepted = [entry for entry in value["claims"] if entry["section"] in context.sections
                         and entry["evidence"] and set(entry["evidence"]) <= current]
+            invalid = invalid_citations(accepted, context, sources) if agent_id == "A3" else set()
             discarded_all = bool(value["claims"] and not accepted and agent_id == "A3" and context.evidence)
-            if discarded_all and not str(batch_number).endswith("r"):
+            if (invalid or discarded_all) and not str(batch_number).endswith("r"):
                 correction = "Return only assigned section IDs and cite exactly the supplied evidence identifiers."
+                if invalid:
+                    correction += (" Regenerate this batch. Each evidence_location must reference an ID in its"
+                                   " claim's evidence and use absolute source lines within that exact span."
+                                   " Report a gap if the source cannot support the claim.")
+                if cache:
+                    correction_keys[f"{batch_number}r"] = key
                 pending.appendleft((f"{batch_number}r", context.model_copy(update={
                     "feedback": f"{context.feedback}\n{correction}".strip()})))
                 totals["scope_retries"] = totals.get("scope_retries", 0) + 1
-                totals["execution_events"].append({**activity, "status": "scope_retry",
+                totals["execution_events"].append({**activity, "status": "citation_retry" if invalid else "scope_retry",
                     "output_claim_count": len(value.get("claims", [])), "tool_invocations": result.tool_calls})
                 continue
+            if invalid:
+                accepted = [claim for index, claim in enumerate(accepted) if index not in invalid]
+                value["gaps"].append(f"A3 citation review required for batch {batch_number}: "
+                                     f"{len(invalid)} claims excluded after correction for invalid source locations.")
+                totals["execution_events"].append({**activity, "status": "invalid_citations_excluded",
+                                                    "excluded_claim_count": len(invalid)})
             if sources is not None and agent_id in {"A1", "A2"}:
                 primary = {item["id"] for item in context.evidence if item["path"] == context.scope}
                 accepted = [entry for entry in accepted if primary.intersection(entry["evidence"])]
@@ -535,11 +585,13 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                 if len(valid_dependencies) != len(value["dependencies"]):
                     value["gaps"].append("Excluded dependencies without an in-scope original source citation.")
                 value["dependencies"] = valid_dependencies
-            if len(accepted) != len(value["claims"]):
+            if len(accepted) + len(invalid) != len(value["claims"]):
                 value["gaps"].append("Excluded model output outside this invocation's assigned sections or evidence.")
             value["claims"] = accepted
-            if cache and not discarded_all:
+            if cache and not discarded_all and not invalid:
                 store.put(key, encode(value))
+                if batch_number in correction_keys:
+                    store.put(correction_keys.pop(batch_number), encode(value))
                 if component_key and not result.tool_calls and not value.get("dependencies") and not value["gaps"]:
                     totals.setdefault("component_candidates", []).append((component_key, key))
             output_evidence = sorted({evidence_id for row in [*value["claims"], *value.get("dependencies", [])]

@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+import shutil
+from threading import Event
 from zipfile import ZipFile
 from types import SimpleNamespace
 
@@ -82,6 +85,56 @@ def test_conflicts_and_impact():
     assert source_changes(d, changed)["reuse_candidates"] == ["OTHER.CLLE"]
     assert component_signature(d["repository_manifest"], "MAIN.RPGLE")
     assert not source_changes(d, d)["affected"]
+
+
+@pytest.mark.parametrize("second_key", [
+    pytest.param("other", id="different-key-writer-finishes-during-copy"),
+    pytest.param("snapshot", id="same-key-writers-publish-once"),
+])
+def test_local_put_during_snapshot_copy(monkeypatch, tmp_path, second_key):
+    store = LocalStore(tmp_path / "store")
+    source = tmp_path / "source"
+    source.write_bytes(b"abcd" * (1024 * 1024))
+    paused, resume = Event(), Event()
+
+    def paused_copy(src, dst):
+        with src.open("rb") as reader, dst.open("wb") as writer:
+            writer.write(reader.read(64 * 1024))
+            writer.flush()
+            paused.set()
+            assert resume.wait(15), "snapshot copy was never released"
+            shutil.copyfileobj(reader, writer)
+
+    monkeypatch.setattr(shutil, "copyfile", paused_copy)
+    winner = b"second writer"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(store.put, "snapshot", source)
+        try:
+            assert paused.wait(10)
+            assert not store.exists("snapshot")
+            pool.submit(store.put, second_key, winner).result(timeout=10)
+            assert store.read(second_key) == winner
+        finally:
+            resume.set()
+        first.result(timeout=10)
+
+    assert store.read(second_key) == winner
+    if second_key != "snapshot":
+        assert digest(store.read("snapshot")) == digest(source)
+    assert {p.name for p in (store.root / "blobs").iterdir()} == {"snapshot", second_key}
+
+
+def test_local_put_cleans_up_failed_copy(monkeypatch, tmp_path):
+    store = LocalStore(tmp_path / "store")
+
+    def failed_copy(src, dst):
+        dst.write_bytes(b"partial")
+        raise OSError("copy interrupted")
+
+    monkeypatch.setattr(shutil, "copyfile", failed_copy)
+    with pytest.raises(OSError, match="copy interrupted"):
+        store.put("snapshot", tmp_path / "source")
+    assert list((store.root / "blobs").iterdir()) == []
 
 
 def test_azure_chunk_download(monkeypatch, tmp_path):
