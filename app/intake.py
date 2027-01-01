@@ -2,7 +2,7 @@
 import tempfile
 import shutil
 import io
-from .config import MAX_FILES, MIN_FREE
+from .config import MAX_FILES, MAX_MEMBER, MIN_FREE
 import os
 import stat
 from pathlib import Path
@@ -108,7 +108,7 @@ def staged_files(root):
                 raise ValueError("Mapped sources must contain only regular files and directories.")
             count += 1
             total += before.st_size
-            if count > MAX_FILES or total > MAX_EXPANDED:
+            if before.st_size > MAX_MEMBER or count > MAX_FILES or total > MAX_EXPANDED:
                 raise ValueError("Mapped source exceeds the file or expanded-size limit.")
             yield path.relative_to(root).as_posix(), path, before
 
@@ -187,12 +187,32 @@ def snapshot(source, *, workspace=None):
     elif stat.S_ISREG(info.st_mode) and source.suffix.lower() == ".zip":
         if info.st_size > MAX_ARCHIVE:
             raise ValueError("ZIP exceeds archive limit.")
-        with source.open("rb") as stream, data.open("xb") as output:
-            if not os.path.samestat(info, os.fstat(stream.fileno())):
-                raise ValueError("Source ZIP changed before opening.")
-            shutil.copyfileobj(stream, output, 262144)
-            if stream.tell() != info.st_size or os.fstat(stream.fileno()).st_mtime_ns != info.st_mtime_ns:
-                raise ValueError("Source ZIP changed during snapshot.")
+        created = False
+        try:
+            if shutil.disk_usage(workspace).free < MIN_FREE + info.st_size:
+                raise ValueError("Insufficient disk space while copying source ZIP.")
+            with source.open("rb") as stream, data.open("xb") as output:
+                created = True
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    raise ValueError("Source ZIP changed before opening.")
+                copied = 0
+                while True:
+                    chunk = stream.read(262144)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > MAX_ARCHIVE or copied > info.st_size:
+                        raise ValueError("Source ZIP grew beyond its archive limit during snapshot.")
+                    if shutil.disk_usage(workspace).free < MIN_FREE + len(chunk):
+                        raise ValueError("Insufficient disk space while copying source ZIP.")
+                    output.write(chunk)
+                after = os.fstat(stream.fileno())
+                if copied != info.st_size or after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+                    raise ValueError("Source ZIP changed during snapshot.")
+        except BaseException:
+            if created:
+                data.unlink(missing_ok=True)
+            raise
         origin = "zip"
     else:
         raise ValueError("Select a source folder or a .zip file.")

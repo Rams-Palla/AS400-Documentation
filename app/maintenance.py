@@ -264,8 +264,9 @@ def build_reference(doc, snapshot):
         members[path]["outgoing"].append(relationship)
         if target in members:
             members[target]["incoming"].append(relationship)
-            upstream[target].add(path)
-            if label == "copybook":
+            if edge["resolution"] == "export candidate":
+                upstream[target].add(path)
+            if label == "copybook" and edge["resolution"] == "export candidate":
                 copybook_links[path].add(target)
     for path, member in members.items():
         included = reachable(path, copybook_links)

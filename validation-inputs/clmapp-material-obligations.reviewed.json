@@ -1,0 +1,125 @@
+{
+    "schema":  "reviewed-material-obligations/v1",
+    "source_sha256":  "337ab03bbfa3951681d84f4c3f0c2b8401b3b1cca9ecbab973d4f24b84db8e5f",
+    "reviewed_scope":  {
+                           "paths":  [
+                                         "CLMAPP/CLMPGM/QRPGLESRC/CLMAUTH.SQLRPGLE",
+                                         "CLMAPP/CLMPGM/QRPGLESRC/CLMASSESS.SQLRPGLE",
+                                         "CLMAPP/CLMPGM/QCLSRC/CLMNIGHT.CLLE",
+                                         "CLMAPP/CLMPGM/QRPGLESRC/CLMREC.SQLRPGLE",
+                                         "CLMAPP/CLMPGM/QCLSRC/CLMEXPORT.CLLE"
+                                     ],
+                           "roles":  [
+                                         "A1",
+                                         "A2"
+                                     ]
+                       },
+    "reviewer":  "Rambabu Palla",
+    "reviewed_at":  "2026-12-31T17:55:17.9867464Z",
+    "obligations":  [
+                        {
+                            "id":  "CLM-DRAFT-001",
+                            "roles":  [
+                                          "A1"
+                                      ],
+                            "path":  "CLMAPP/CLMPGM/QRPGLESRC/CLMAUTH.SQLRPGLE",
+                            "sha256":  "ac0d74b25cd92aa873b82f51285b0b952a9776d988b614ec1a67ea80caa204a7",
+                            "start":  18,
+                            "end":  18,
+                            "kind":  "branch",
+                            "proposition":  "After the request and actor lookups succeed, an actor whose ACTIVE flag is not Y is refused authorization",
+                            "outcome":  "INACTIVE returned; authorization exits"
+                        },
+                        {
+                            "id":  "CLM-DRAFT-002",
+                            "roles":  [
+                                          "A1"
+                                      ],
+                            "path":  "CLMAPP/CLMPGM/QRPGLESRC/CLMAUTH.SQLRPGLE",
+                            "sha256":  "ac0d74b25cd92aa873b82f51285b0b952a9776d988b614ec1a67ea80caa204a7",
+                            "start":  21,
+                            "end":  22,
+                            "kind":  "branch",
+                            "proposition":  "On the financial authorization path for RA or PQ, when the absolute request amount exceeds the actor limit, a self-approver or blank approver is rejected",
+                            "outcome":  "APPROVAL returned; authorization exits"
+                        },
+                        {
+                            "id":  "CLM-DRAFT-003",
+                            "roles":  [
+                                          "A1"
+                                      ],
+                            "path":  "CLMAPP/CLMPGM/QRPGLESRC/CLMASSESS.SQLRPGLE",
+                            "sha256":  "cc77ac5c963e015c554776cefd76a55e3d471636eda9913a95407fa2f76d4e09",
+                            "start":  27,
+                            "end":  29,
+                            "kind":  "branch",
+                            "proposition":  "After preceding checks succeed, net assessment less than paid plus pending amounts stops before the CFEAT update",
+                            "outcome":  "ASSESSFLOOR returned; update skipped"
+                        },
+                        {
+                            "id":  "CLM-DRAFT-004",
+                            "roles":  [
+                                          "A1"
+                                      ],
+                            "path":  "CLMAPP/CLMPGM/QRPGLESRC/CLMASSESS.SQLRPGLE",
+                            "sha256":  "cc77ac5c963e015c554776cefd76a55e3d471636eda9913a95407fa2f76d4e09",
+                            "start":  27,
+                            "end":  29,
+                            "kind":  "branch",
+                            "proposition":  "After preceding checks succeed, net assessment greater than or equal to paid plus pending amounts reaches the CFEAT update",
+                            "outcome":  "CFEAT GROSSAMT and NETAMT update attempted for the claim\u0027s COL feature"
+                        },
+                        {
+                            "id":  "CLM-DRAFT-005",
+                            "roles":  [
+                                          "A1"
+                                      ],
+                            "path":  "CLMAPP/CLMPGM/QCLSRC/CLMNIGHT.CLLE",
+                            "sha256":  "9a94d1abf14b720696c79dacac78f0793faffdac465afca00b91252100f4bfd0",
+                            "start":  3,
+                            "end":  5,
+                            "kind":  "call",
+                            "proposition":  "The nightly CL source specifies calls to CLMSYN/CLMIMPORT, CLMSYN/CLMBATCH and CLMSYN/CLMDIAR in that order on normal sequential execution",
+                            "outcome":  "Ordered import, batch and diary call sites; successful execution is not asserted"
+                        },
+                        {
+                            "id":  "CLM-DRAFT-006",
+                            "roles":  [
+                                          "A2"
+                                      ],
+                            "path":  "CLMAPP/CLMPGM/QRPGLESRC/CLMREC.SQLRPGLE",
+                            "sha256":  "623148e841c3ea4d9d7c534ab73a14ee430465e83a15df319ca1ebe32b57b1ef",
+                            "start":  18,
+                            "end":  20,
+                            "kind":  "database",
+                            "proposition":  "After earlier checks succeed, existing recovered amount plus requested recovery less than or equal to paid amount reaches the CFEAT RECAMT increment",
+                            "outcome":  "CFEAT RECAMT increment by requested amount attempted for the claim\u0027s COL feature"
+                        },
+                        {
+                            "id":  "CLM-DRAFT-007",
+                            "roles":  [
+                                          "A2"
+                                      ],
+                            "path":  "CLMAPP/CLMPGM/QRPGLESRC/CLMREC.SQLRPGLE",
+                            "sha256":  "623148e841c3ea4d9d7c534ab73a14ee430465e83a15df319ca1ebe32b57b1ef",
+                            "start":  20,
+                            "end":  22,
+                            "kind":  "database",
+                            "proposition":  "After the feature update reports SQLCODE zero, recovery attempts to insert an RC movement in CLEDGER",
+                            "outcome":  "CLEDGER RC row insert attempted; nonzero insert SQLCODE sets SQLERROR"
+                        },
+                        {
+                            "id":  "CLM-DRAFT-008",
+                            "roles":  [
+                                          "A2"
+                                      ],
+                            "path":  "CLMAPP/CLMPGM/QCLSRC/CLMEXPORT.CLLE",
+                            "sha256":  "52ef08c585e8354e15dc821dd2ff0f5d179a80d3fbc8e2d83d76d46f46e3f9e2",
+                            "start":  3,
+                            "end":  5,
+                            "kind":  "interface",
+                            "proposition":  "Export copies CLMSYN/COUTBOUND to the supplied \u0026PATH stream-file path with replacement, delimited data and stream CCSID 1208",
+                            "outcome":  "Outbound stream-file export attempted; no external transmission asserted"
+                        }
+                    ]
+}

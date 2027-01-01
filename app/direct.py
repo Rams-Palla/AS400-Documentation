@@ -63,7 +63,8 @@ def local_api_key(mode=MODE):
 
 
 class DirectAgent:
-    def __init__(self, role, settings=None, *, request_hooks=None):
+    def __init__(self, role, settings=None, *, request_hooks=None, max_retries=2, max_output_tokens=None,
+                 response_check=None, retry_marker=None):
         if role not in ROLES:
             raise ValueError("Agent role is outside the approved registry.")
         settings = settings if settings is not None else direct_settings()
@@ -71,6 +72,10 @@ class DirectAgent:
         self.endpoint = settings["endpoint"]
         self.model = PRIMARY_MODEL
         self.request_hooks = request_hooks
+        self.max_retries = max_retries
+        self.max_output_tokens = max_output_tokens
+        self.response_check = response_check
+        self.retry_marker = retry_marker
         self.resources = AsyncExitStack()
 
     async def __aenter__(self):
@@ -99,7 +104,7 @@ class DirectAgent:
                 transport["http_client"] = await resources.enter_async_context(
                     DefaultAsyncHttpxClient(event_hooks=self.request_hooks))
             client = await resources.enter_async_context(AsyncOpenAI(
-                base_url=self.endpoint, api_key=auth, max_retries=2, timeout=120, **transport))
+                base_url=self.endpoint, api_key=auth, max_retries=self.max_retries, timeout=120, **transport))
             self.client = OpenAIChatClient(model=self.model, async_client=client)
             self.resources = resources.pop_all()
         return self
@@ -115,7 +120,9 @@ class DirectAgent:
 
         try:
             result = await run_role(self.role, payload, self.client, self.model,
-                                    feedback_routing=feedback_routing, sources=sources)
+                                    feedback_routing=feedback_routing, sources=sources,
+                                    max_output_tokens=self.max_output_tokens,
+                                    response_check=self.response_check, retry_marker=self.retry_marker)
         except TimeoutError as exc:
             raise ModelInvocationTimeout(f"{self.role} on deployment {self.model} exceeded the invocation timeout.") from exc
         except OutputValidationFailed as exc:

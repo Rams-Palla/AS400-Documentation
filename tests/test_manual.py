@@ -9,6 +9,7 @@ from app import agents
 from app.discovery import discover
 from app.maintenance import build_reference, compare_signatures
 from app.manual import reconcile_edges
+from app.repository_manifest import dependency_graph
 from app.source_evidence import SourceEvidence
 from app.store import digest
 
@@ -210,6 +211,35 @@ def test_hybrid_preserves_static_edges_and_keeps_distinct_reviewed_findings(snap
     assert demo["resolved"] == "LIB/DEMO.RPGLE" and demo["start"] == 2
     assert demo["supporting_claims"] == ["A3-1"]
     assert any(row["target"] == "EXTERNAL" and row["provenance"] == "reviewed agent finding" for row in reconciled)
+
+
+def test_reconcile_edges_retains_unsupported_binding_diagnostic_without_impact(snapshot):
+    discovery, sources = snapshot
+    caller = "LIB/DRIVER.CLLE"
+    evidence = sources.spans(caller)[0]["id"]
+    finding = {"id": evidence, "claim_id": "A3-invented", "path": caller, "start": 2,
+               "target": "INVENTED", "resolved": "LIB/DEMO.RPGLE", "category": "program call",
+               "resolution": "export candidate", "origin_verification": "unsupported", "evidence": [evidence]}
+    rows = reconcile_edges(discovery, [finding], sources)
+    rejected, = [row for row in rows if row["target"] == "INVENTED"]
+    assert rejected["resolved"] == "" and rejected["resolution"] == "unsupported binding"
+    assert rejected["resolution_basis"]
+    assert any(row["target"] == "DEMO" and row["resolved"] == "LIB/DEMO.RPGLE" for row in rows)
+
+
+def test_assembly_graph_export_follows_reconciled_manual_edges(snapshot):
+    discovery, sources = snapshot
+    discovery["dependency_graph"] = dependency_graph(discovery)
+    doc = assemble({"name": "Fixture"}, discovery, {"claims": [], "gaps": []},
+                   {"issues": [], "gaps": []}, sources)
+    manual_edges = {(row["path"], row["category"], row["resolved"], row["start"])
+                    for row in doc["edges"] if row["resolved"] and row["resolution"] == "export candidate"
+                    and row["category"] not in {"dynamic call", "interface stream"}}
+    graph_edges = {(row["source"], row["category"], row["target"], site["line"])
+                   for row in doc["dependency_graph"]["edges"] if row["target_is_export_member"]
+                   for site in row["sites"]}
+    assert graph_edges == manual_edges
+    assert doc["developer_maintenance"]["programs"]["LIB/DEMO.RPGLE"]["callers"]
 
 
 def test_citation_validation_rejects_unknown_ids_without_a_semantic_verdict(snapshot):

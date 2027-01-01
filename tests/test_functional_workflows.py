@@ -1,4 +1,5 @@
 from copy import deepcopy
+import re
 
 import pytest
 
@@ -78,6 +79,20 @@ def test_standalone_sql_queries_remain_independent():
         ["SELECT id FROM records;", "SELECT id FROM errors;"], "Db2 SQL"), independent_queries=True)
     assert [edge["type"] for edge in result["transitions"] if edge["source"] == result["entry"]] == [
         "independent query", "independent query"]
+
+
+def test_cl_workflow_uses_shared_continuation_ranges_and_submission_timing():
+    source = "PGM\nCALL PGM( +\n RELEASE)\nSBMJOB CMD(CALL PGM( -\n RELEASE)) JOBQ(QBATCH)\nENDPGM"
+    statements = source_statements(source.splitlines(), "CL")
+    assert [(row.opcode, row.start, row.end) for row in statements] == [
+        ("CALL", 2, 3), ("SBMJOB", 4, 5)]
+    calls = [{"line": 2, "target": "QRPGLESRC/RELEASE.RPGLE", "match": re.compile("RELEASE")},
+             {"line": 4, "target": "QRPGLESRC/RELEASE.RPGLE", "match": re.compile("RELEASE")}]
+    result = SourceFlow("cl", "QCLSRC/RUN.CLLE", None, calls, {}).build(statements)
+    nodes = sorted((row for row in result["nodes"] if row["type"] == "invocation"),
+                   key=lambda row: row["source"]["line"])
+    assert [(row["label"], row["source"]["line"], row["source"]["end"]) for row in nodes] == [
+        ("Invoke RELEASE", 2, 3), ("Submit job", 4, 5)]
 
 
 def test_rejects_an_unrelated_call_an_invented_boundary_and_unsourced_timing():

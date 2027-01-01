@@ -6,16 +6,16 @@ import zlib
 from functools import lru_cache
 
 from .config import ROOT
-from .source_evidence import SourceEvidence
+from .source_evidence import SOURCE_KINDS, SourceEvidence, _decoded_status, has_rejected_controls
 from .store import digest, encode, source_data, data_size
 
-CACHE_SCHEMA = "decoded-source-v1"
+CACHE_SCHEMA = "decoded-source-v2"
 _LOAD_LOCK = Lock()
 
 
 def inventory_signature(discovery):
-    from .source_evidence import SOURCE_KINDS
-    rows = sorted((row["path"], row["kind"], row["sha256"], row["line_count"])
+    rows = sorted((row["path"], row["kind"], row["sha256"], row["line_count"],
+                   row.get("bytes"), row.get("encoding"), row.get("ccsid"))
                   for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS)
     return digest(encode(rows))
 
@@ -49,6 +49,8 @@ def load_discovery(store, project_id, source):
 
 
 def cache_index_key(project_id, source_sha256, discovery, policy_signature):
+    if discovery.get("archive_sha256") != source_sha256:
+        raise ValueError("Discovery fingerprint does not match the active source cache snapshot.")
     inventory = inventory_signature(discovery)
     processing = processing_signature()
     fingerprint = digest(encode([CACHE_SCHEMA, source_sha256, inventory, policy_signature, processing]))
@@ -72,10 +74,10 @@ def _write_cache(store, project_id, source, discovery, archive):
     snapshot = SourceEvidence(archive, discovery)
     folder = index_key.rsplit("/", 1)[0]
     entries = {}
-    for path in snapshot.index():
-        member = snapshot.paths[path]
+    for path, member in snapshot.paths.items():
         record = {"path": path, "sha256": member["sha256"], "kind": member["kind"],
-                  "line_count": member["line_count"], "lines": snapshot.lines(path)}
+                  "line_count": member["line_count"], "status": snapshot.source_status(path),
+                  "lines": snapshot.lines(path)}
         compressor = zlib.compressobj(6)
         parts = []
         for token in json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).iterencode(record):
@@ -107,20 +109,37 @@ def _load_cached_source(store, index_key, source_sha256, policy_signature, expec
     if (index.get("schema") != CACHE_SCHEMA or index.get("source_sha256") != source_sha256
             or index.get("policy_signature") != policy_signature):
         raise ValueError("Persistent source cache identity does not match the active source.")
+    discovery = json.loads(inventory_payload)
+    inventory = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
+    if set(index["entries"]) != set(inventory) or any(
+            entry.get("source_sha256") != inventory[path]["sha256"]
+            or entry.get("line_count") != inventory[path]["line_count"]
+            for path, entry in index["entries"].items()):
+        raise ValueError("Persistent source cache index does not match the discovery inventory.")
+
     @lru_cache(maxsize=16)
     def load_member(path):
         entry = index["entries"][path]
+        member = inventory[path]
         payload = store.read(entry["key"])
         if digest(payload) != entry["payload_sha256"]:
             raise ValueError("Persistent source cache member checksum mismatch.")
         record = json.loads(zlib.decompress(payload))
         if (record.get("path") != path or record.get("sha256") != entry["source_sha256"]
-                or len(record.get("lines", [])) != entry["line_count"]):
+                or record.get("kind") != member["kind"] or record.get("line_count") != entry["line_count"]):
             raise ValueError("Persistent source cache member does not match its index.")
-        if not all(isinstance(line, str) for line in record["lines"]):
+        lines, status = record.get("lines"), record.get("status")
+        if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
             raise ValueError("Cached lines must contain text.")
-        return tuple(record["lines"])
-    return SourceEvidence.from_cached_lines(json.loads(inventory_payload), policy_signature,
+        if status == "evidence_projection_rejected":
+            if lines or not member["line_count"] or member["kind"] == "Other":
+                raise ValueError("Invalid cached evidence projection rejection.")
+        elif (len(lines) != member["line_count"] or status != _decoded_status(member, member.get("encoding", ""), lines)
+              or any(has_rejected_controls(line) or "\n" in line or "\r" in line for line in lines)):
+            raise ValueError("Persistent source cache decoded evidence does not match the inventory.")
+        return status, tuple(lines)
+
+    return SourceEvidence.from_cached_lines(discovery, policy_signature,
                                             index["entries"], loader=load_member)
 
 

@@ -1,5 +1,5 @@
 # Default coordinator model: balances reasoning quality with 5-hour quota preservation
-model = "gpt-6.2-astra"
+model = "gpt-6-sol"
 model_reasoning_effort = "medium"
 
 [agents]

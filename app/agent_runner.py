@@ -112,6 +112,21 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads, t
     if role == "A3":
         from .section_prompts import section_instructions
         prompt += "\n\n" + section_instructions(context.sections)
+    elif role in {"A1", "A2"} and sources is not None:
+        from .material_obligations import EFFECT_FIELDS, MATERIAL_SECTIONS
+
+        choices = []
+        for kind, sections in MATERIAL_SECTIONS.items():
+            assigned = sorted(sections.intersection(context.sections, profile["sections"]))
+            if assigned:
+                fields = "/".join(EFFECT_FIELDS.get(kind, ("branches.condition/action/outcome",)))
+                choices.append(f"{kind} -> {'/'.join(assigned)} (detail.{fields})")
+        prompt += ("\n\nFor this member use only the assigned sections. Supported observation mappings: "
+                   + (", ".join(choices) or "none") + ". Copy evidence IDs alone from supplied records or"
+                   " successful read_source results. Use the exact primary member, one-based claim_index,"
+                   " and matching direct location. Copy each structured outcome verbatim. Bind multiple"
+                   " direct sites with location.effect and distinct guards with location.condition."
+                   " Keep unsupported observations unresolved with a reason and null claim_index.")
     allowed = {entry["id"]: entry for entry in context.evidence}
     def lookup_evidence(evidence_id: str) -> str:
         """Read an evidence record already present in the current request."""
@@ -152,8 +167,10 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads, t
             nonlocal reads
             if reads >= 4:
                 tool_calls.append({"tool": "read_source", "member": member[:300], "line": line,
-                                   "status": "limit_reached"})
-                return '{"status":"limit_reached"}'
+                                   "status": "limit_reached", "reads_used": reads,
+                                   "read_limit": 4, "reads_remaining": 0})
+                return json.dumps({"status": "limit_reached", "reason": "retrieval_exhausted",
+                                   "reads_used": reads, "read_limit": 4, "reads_remaining": 0})
             reads += 1
             found = sources.read(member, line)
             if "id" in found:
@@ -170,7 +187,8 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads, t
     return Agent(client=client, name=role, instructions=prompt, tools=tools), schema
 
 
-async def run_role(role, payload, client, model, *, feedback_routing=False, sources=None):
+async def run_role(role, payload, client, model, *, feedback_routing=False, sources=None,
+                   max_output_tokens=None, response_check=None, retry_marker=None):
     from agent_framework.exceptions import ChatClientException
     from .operation_model import SCOPE
 
@@ -192,29 +210,52 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
                 prompt += " Group repeated operations and related fields. Describe each distinct dependency once."
         try:
             async with asyncio.timeout(140):
-                response = await agent.run(prompt, options={
+                options = {
                     "response_format": schema, "store": False, "truncation": "disabled",
-                })
+                }
+                if max_output_tokens is not None:
+                    options["max_output_tokens"] = max_output_tokens
+                response = await agent.run(prompt, options=options)
             usage = response.usage_details or {}
             input_tokens += usage.get("input_token_count") or 0
             output_tokens += usage.get("output_token_count") or 0
+            problem = response_check() if response_check is not None else None
+            if problem:
+                if attempt:
+                    raise OutputValidationFailed(f"Provider response incomplete after one retry ({problem}).")
+                if retry_marker is not None:
+                    retry_marker()
+                record("agent.validation_retries", 1, {"agent": role}, kind="counter")
+                continue
             if str(response.finish_reason) == "content_filter":
                 raise InvalidModelOutput("Azure filtered the model response.")
             if str(response.finish_reason) == "length":
                 if attempt:
                     raise OutputValidationFailed("Azure reached its response token limit after one retry.")
+                if retry_marker is not None:
+                    retry_marker()
                 record("agent.validation_retries", 1, {"agent": role}, kind="counter")
                 continue
             result = (schema.model_validate(response.value) if response.value is not None
                       else schema.model_validate_json(response.text))
         except (ChatClientException, ValidationError) as exc:
             invalid = exc.__cause__ if isinstance(exc, ChatClientException) else exc
+            problem = response_check() if response_check is not None else None
+            if problem:
+                if attempt:
+                    raise OutputValidationFailed(f"Provider response incomplete after one retry ({problem}).") from exc
+                if retry_marker is not None:
+                    retry_marker()
+                record("agent.validation_retries", 1, {"agent": role}, kind="counter")
+                continue
             if not isinstance(invalid, ValidationError):
                 raise
             if attempt:
                 codes = ", ".join(sorted({issue["type"] for issue in invalid.errors(
                     include_url=False, include_context=False, include_input=False)}))
                 raise OutputValidationFailed(f"Structured output failed validation after one retry ({codes}).") from exc
+            if retry_marker is not None:
+                retry_marker()
             record("agent.validation_retries", 1, {"agent": role}, kind="counter")
         else:
             break

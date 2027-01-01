@@ -3,35 +3,37 @@ import logging
 import json
 import os
 from threading import Timer
-from tempfile import TemporaryFile
 import time
 import re
 import shlex
 import shutil
 import subprocess
 import tarfile
+import threading
 from pathlib import PurePosixPath
 from sys import platform
 from tempfile import TemporaryDirectory  # Kept for the existing SSH handoff test hook.
 
-from .config import MAX_FILES, MAX_EXPANDED, SSH_TIMEOUT, EXTRACT_TIMEOUT, MIN_FREE
+from .config import MAX_FILES, MAX_MEMBER, MAX_EXPANDED, SSH_TIMEOUT, EXTRACT_TIMEOUT, MIN_FREE
+from .discovery import SOURCE_BOUNDARY_FILE, valid_root_exclusions
 from .intake import staged_files
 from .staging_lifecycle import SSH_REGISTRY, staging
 
 
-def remote_tar_command(remote):
-    """Apply optional exclusions at the source root before bytes enter SSH."""
+def configured_root_exclusions():
     raw = os.getenv("SOURCE_SSH_EXCLUDE_ROOT", "[]")
     try:
         patterns = json.loads(raw)
     except ValueError as exc:
         raise ValueError("SOURCE_SSH_EXCLUDE_ROOT must be a JSON list of top-level name patterns.") from exc
-    if not isinstance(patterns, list) or any(
-        not isinstance(pattern, str) or not pattern or "/" in pattern or "\\" in pattern
-        or any(ord(char) < 32 for char in pattern)
-        for pattern in patterns
-    ):
+    if not valid_root_exclusions(patterns):
         raise ValueError("SOURCE_SSH_EXCLUDE_ROOT entries must be top-level name patterns.")
+    return patterns
+
+
+def remote_tar_command(remote, *, exclusions=None):
+    """Apply optional exclusions at the source root before bytes enter SSH."""
+    patterns = configured_root_exclusions() if exclusions is None else exclusions
     quoted = shlex.quote(remote)
     options = "".join(" --exclude=" + shlex.quote("./" + pattern) for pattern in patterns)
     return (f"command -v tar >/dev/null || exit 127; "
@@ -85,7 +87,8 @@ def stage(host, user, port, remote, destination, identity, known_hosts):
         (workspace / "ssh-config").touch()
         payload = workspace / "payload"
         payload.mkdir()
-        remote_command = remote_tar_command(remote)
+        exclusions = configured_root_exclusions()
+        remote_command = remote_tar_command(remote, exclusions=exclusions)
         args = [tool, "-F", "ssh-config", "-p", str(port), "-i", str(identity),
                 "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes",
                 "-o", "UserKnownHostsFile=pinned_hosts", "-o", "GlobalKnownHostsFile=none",
@@ -98,6 +101,21 @@ def stage(host, user, port, remote, destination, identity, known_hosts):
         _transfer(args, workspace, payload)
         if not any(staged_files(payload)):
             raise ValueError("Empty SSH source folder.")
+        if any(item.name.casefold() == SOURCE_BOUNDARY_FILE for item in payload.iterdir()):
+            raise ValueError(f"SSH source contains reserved boundary file {SOURCE_BOUNDARY_FILE}.")
+        if exclusions:
+            boundary = json.dumps({
+                "schema": "ssh-source-boundary/v1", "excluded_roots": exclusions,
+            }).encode("utf-8")
+            count, size = 1, len(boundary)
+            for _, _, member in staged_files(payload):
+                count += 1
+                size += member.st_size
+            if len(boundary) > MAX_MEMBER or count > MAX_FILES or size > MAX_EXPANDED:
+                raise ValueError("SSH source and boundary declaration exceed file or expanded-size limits.")
+            if shutil.disk_usage(workspace).free < MIN_FREE + len(boundary):
+                raise ValueError("Insufficient SSH staging disk space for the boundary declaration.")
+            (payload / SOURCE_BOUNDARY_FILE).write_bytes(boundary)
         if destination.exists() or destination.is_symlink():
             raise ValueError("The destination already exists.")
         try:
@@ -105,6 +123,9 @@ def stage(host, user, port, remote, destination, identity, known_hosts):
         except PermissionError:
             # Windows may deny moving a directory out of a temporary staging root.
             with staging(parent, registry_root=registry) as (candidate, _bind):
+                size = sum(path.stat().st_size for _, path, _ in staged_files(payload))
+                if shutil.disk_usage(candidate).free < MIN_FREE + size:
+                    raise ValueError("Insufficient disk space for SSH fallback copy.")
                 shutil.copytree(payload, candidate, dirs_exist_ok=True)
                 publish(candidate)
     return destination
@@ -112,10 +133,26 @@ def stage(host, user, port, remote, destination, identity, known_hosts):
 
 def _transfer(args, workspace, payload):
     """Stream the SSH channel into a private directory and wait for remote success."""
-    with TemporaryFile(dir=workspace) as errors, subprocess.Popen(
-            args, cwd=workspace, stdout=subprocess.PIPE, stderr=errors) as process:
+    diagnostics = bytearray()
+    with subprocess.Popen(args, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        def drain():
+            while True:
+                chunk = process.stderr.read(8192)
+                if not isinstance(chunk, (bytes, bytearray)) or not chunk:
+                    break
+                diagnostics.extend(chunk)
+                if len(diagnostics) > 8192:
+                    del diagnostics[:-8192]
+        drain_thread = threading.Thread(target=drain, daemon=True)
+        drain_thread.start()
         timer = Timer(SSH_TIMEOUT, process.kill)
         timer.start()
+        extraction_expired = threading.Event()
+        def expire_extraction():
+            extraction_expired.set()
+            process.kill()
+        extract_timer = threading.Timer(EXTRACT_TIMEOUT, expire_extraction)
+        extract_timer.start()
         try:
             try:
                 _extract_source_tar(process.stdout, payload)
@@ -125,12 +162,15 @@ def _transfer(args, workspace, payload):
                     raise ValueError("SSH returned an invalid TAR stream.") from exc
             finally:
                 process.stdout.close()
+                extract_timer.cancel()
+                drain_thread.join(timeout=1)
             code = process.wait()
             if not timer.is_alive():
                 raise ValueError("SSH transfer timed out.")
+            if extraction_expired.is_set():
+                raise ValueError("SSH extraction timed out.")
             if code:
-                errors.seek(0)
-                message = errors.read(8192).lower()
+                message = bytes(diagnostics).lower()
                 reason = ("host key verification" if b"host key" in message else
                           "authentication or read permissions" if b"permission denied" in message or code == 126 else
                           "remote tar unavailable" if code == 127 else
@@ -138,6 +178,7 @@ def _transfer(args, workspace, payload):
                 raise ValueError(f"SSH failed during {reason} (exit {code}).")
         finally:
             timer.cancel()
+            extract_timer.cancel()
             if process.poll() is None:
                 process.kill()
 
@@ -147,6 +188,7 @@ def _extract_source_tar(archive_path, destination):
     root = destination.resolve()
     start = time.monotonic()
     count = total = 0
+    directories = set()
     options = {"fileobj": archive_path} if hasattr(archive_path, "read") else {"name": archive_path}
     with tarfile.open(mode="r|", **options) as archive:
         for index, member in enumerate(archive, 1):
@@ -165,11 +207,17 @@ def _extract_source_tar(archive_path, destination):
             if resolved != root and root not in resolved.parents:
                 raise ValueError("The remote source archive contains an unsafe path.")
             if member.isdir():
+                directories.update(str(PurePosixPath(*parts[:depth])) for depth in range(1, len(parts) + 1))
+                if len(directories) > MAX_FILES:
+                    raise ValueError("SSH source exceeds directory limit.")
                 target.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
+                directories.update(str(PurePosixPath(*parts[:depth])) for depth in range(1, len(parts)))
+                if len(directories) > MAX_FILES:
+                    raise ValueError("SSH source exceeds directory limit.")
                 count += 1
                 total += member.size
-                if count > MAX_FILES or total > MAX_EXPANDED:
+                if member.size > MAX_MEMBER or count > MAX_FILES or total > MAX_EXPANDED:
                     raise ValueError("SSH source exceeds file or expanded-size limit.")
                 if shutil.disk_usage(root).free < MIN_FREE + member.size:
                     raise ValueError("Insufficient SSH extraction disk space.")

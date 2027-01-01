@@ -12,6 +12,8 @@ SOURCE_KINDS = PROGRAMS | DDS | {"Db2 SQL", "Copybook", "Binder", "Operational n
                                  "Operational script", "Interface sample", "Data fixture", "Text", "Other"}
 EVIDENCE_ID = re.compile(r"S([a-f0-9]{32})-(\d{1,8})")
 SPAN_BYTES = 1600
+SPAN_COORDINATES = ("start", "end", "column", "end_column")
+UNAVAILABLE_SOURCE = {"unsupported_ccsid", "evidence_projection_rejected", "decode_failed"}
 
 
 def scoped_security_observation(claim):
@@ -134,6 +136,7 @@ class SourceEvidence:
         self.metadata = manifest(self.files)
         self.repository_manifest = discovery.get("repository_manifest", {})
         self.responsibilities = {r["path"]: r["responsibilities"] for r in self.repository_manifest.get("inventory", []) if "responsibilities" in r}
+        self.processing_roles = {r["path"]: r["processing_roles"] for r in self.repository_manifest.get("inventory", []) if "processing_roles" in r}
         self.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
         self.members = defaultdict(list)
         self.ids = {}
@@ -157,6 +160,7 @@ class SourceEvidence:
         instance.metadata = {}
         instance.repository_manifest = discovery.get("repository_manifest", {})
         instance.responsibilities = {r["path"]: r["responsibilities"] for r in instance.repository_manifest.get("inventory", []) if "responsibilities" in r}
+        instance.processing_roles = {r["path"]: r["processing_roles"] for r in instance.repository_manifest.get("inventory", []) if "processing_roles" in r}
         instance.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}
         if set(instance.paths) != set(cached_lines):
             raise ValueError("Cached source member set does not match the discovery inventory.")
@@ -169,36 +173,52 @@ class SourceEvidence:
                 instance.members[row["member"].casefold()].append(path)
                 continue
             lines = tuple(cached_lines[path])
-            if (len(lines) != row["line_count"] or not all(isinstance(line, str) for line in lines)):
+            if (len(lines) != row["line_count"] or not all(isinstance(line, str) for line in lines)
+                    or any(has_rejected_controls(line) for line in lines)):
                 raise ValueError("Cached source line count does not match the discovery inventory.")
-            instance._decoded_lines[path] = lines
+            instance._decoded_lines[path] = (_decoded_status(row, row.get("encoding", ""), lines), lines)
             instance.ids[digest(path.encode())[:32]] = path
             instance.members[row["member"].casefold()].append(path)
         if loader:
-            instance.lines = loader
+            instance._member = loader
         instance.spans = lru_cache(maxsize=128)(instance._spans)
         return instance
 
     def lines(self, path):
+        return self._member(path)[1]
+
+    def source_status(self, path):
+        return self._member(path)[0]
+
+    def _member(self, path):
         if path in self._decoded_lines:
             return self._decoded_lines[path]
         row = self.paths[path]
         raw = self.files[path]
         if digest(raw) != row["sha256"]:
             raise ValueError("A source member does not match its inventory fingerprint.")
-        body, _, _ = decode(path, raw, self.metadata.get(path.casefold(), {}))
-        if any(ord(char) < 32 and char not in "\t\n\r\f" for char in body):
-            return ()
-        lines = body.splitlines()
+        body, encoding, _ = decode(path, raw, self.metadata.get(path.casefold(), {}))
+        lines = tuple(body.splitlines())
+        if has_rejected_controls(body):
+            # Discovery already suppresses this input for unknown member types.
+            status = "decode_failed" if row["kind"] == "Other" else "evidence_projection_rejected"
+            if status == "decode_failed":
+                lines = ()
+        else:
+            status = _decoded_status(row, encoding, lines)
         if len(lines) != row["line_count"]:
             raise ValueError("Decoded source line count does not match the inventory.")
+        if status == "evidence_projection_rejected":
+            lines = ()
         if len(self._decoded_lines) >= 16:
             self._decoded_lines.pop(next(iter(self._decoded_lines)))
-        self._decoded_lines[path] = tuple(lines)
+        self._decoded_lines[path] = (status, lines)
         return self._decoded_lines[path]
 
     def _spans(self, path):
-        lines = self.lines(path)
+        status, lines = self._member(path)
+        if status != "available":
+            return ()
         redacted = tuple(redact_lines(lines, structural=self.paths[path]["kind"] in PROGRAMS))
         records = []
         source_id = digest(path.encode())[:32]
@@ -257,3 +277,17 @@ class SourceEvidence:
 
     def index(self):
         return [path for path, row in self.paths.items() if row["line_count"]]
+
+
+def _decoded_status(row, encoding, lines):
+    if encoding.startswith("Unsupported CCSID "):
+        return "unsupported_ccsid"
+    if encoding in {"Decode failed", "Binary or unspecified encoding", "Invalid fixed record length"}:
+        return "decode_failed"
+    if row.get("bytes") == 0:
+        return "empty"
+    return "available" if any(line.strip() for line in lines) else "blank"
+
+
+def has_rejected_controls(text):
+    return any(ord(char) < 32 and char not in "\t\n\r\f" for char in text)

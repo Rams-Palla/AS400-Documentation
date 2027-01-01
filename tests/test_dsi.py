@@ -60,3 +60,27 @@ def test_dsi_does_not_match_unrelated_fields_by_name():
                 "data_access": [], "field_usage": [], "screen_formats": [], "edges": []}
     dsi = build_dsi(document, {}, Snapshot())
     assert dsi["field_lineage"]["mappings"] == []
+
+
+def test_dsi_resolves_same_line_join_references_by_target_and_coordinate():
+    class JoinSnapshot:
+        paths = {"D/JOINED.LF": {}, "LIBA/CUSTOMER.PF": {}, "LIBB/CUSTOMER.PF": {}}
+
+        def lines(self, path):
+            return ("     A          R JOINR JFILE(LIBA/CUSTOMER LIBB/CUSTOMER)",)
+
+    document = {"inventory": [{"path": path, "member": path.rsplit("/", 1)[-1].split(".")[0],
+                                "kind": "Logical file" if path == "D/JOINED.LF" else "Physical file"}
+                               for path in JoinSnapshot.paths],
+                "record_layouts": [{"id": "join", "name": "JOINR", "path": "D/JOINED.LF",
+                                    "kind": "Logical file", "line": 1, "fields": [], "keys": [],
+                                    "references": [{"target": "LIBA/CUSTOMER", "line": 1},
+                                                   {"target": "LIBB/CUSTOMER", "line": 1}]}],
+                "data_access": [], "field_usage": [], "screen_formats": [],
+                "edges": [{"category": "logical file base", "path": "D/JOINED.LF", "start": 1,
+                           "target": target, "resolved": resolved} for target, resolved in (
+                               ("LIBA/CUSTOMER", "LIBA/CUSTOMER.PF"),
+                               ("LIBB/CUSTOMER", "LIBB/CUSTOMER.PF"))]}
+    dsi = build_dsi(document, {}, JoinSnapshot())
+    refs = dsi["data_structure_catalog"]["structures"][0]["references"]
+    assert [row["resolved_path"] for row in refs] == ["LIBA/CUSTOMER.PF", "LIBB/CUSTOMER.PF"]

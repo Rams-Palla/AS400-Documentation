@@ -53,7 +53,9 @@ def test_gate_ready_missing_and_failure():
     row = d["repository_manifest"]["inventory"][0]
     analysis = {}
     for role in ("A1", "A2"):
-        files = [{"path": row["path"], "status": "processed", "cited_evidence_spans": 1,
+        files = [{"path": row["path"], "sha256": row["sha256"], "status": "processed", "cited_evidence_spans": 1,
+                  "submitted_ranges": [{"evidence_id": s["id"], "start": s["start"], "end": s["end"]}
+                                       for s in row["evidence_spans"]],
                   "evidence_span_status": [{"evidence_id": s["id"], "status": "PROCESSED"}
                                            for s in row["evidence_spans"]]}]
         analysis[role] = {"metrics": {"validation": {"status": "PASSED_WITH_LIMITATIONS",

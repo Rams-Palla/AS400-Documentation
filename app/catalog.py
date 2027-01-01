@@ -6,7 +6,7 @@ from .discovery import PROGRAMS
 from .store import digest
 
 DATABASE_KINDS = {"Physical file", "Logical file", "DDS", "Db2 SQL"}
-IDENTIFIER = r'"(?:[^"]|"")+"|[A-Z_@$#][\w@$#]*'
+IDENTIFIER = r'(?:"(?:[^"]|"")+"|[A-Z_@$#][\w@$#]*)'
 TABLE = re.compile(rf'\bCREATE\s+TABLE\s+((?:{IDENTIFIER})(?:\s*\.\s*(?:{IDENTIFIER}))?)\s*\(', re.I)
 SQL_ACCESS_PATH = re.compile(rf'(?im)^\s*CREATE\s+(?:OR\s+REPLACE\s+|UNIQUE\s+)?(VIEW|INDEX)\s+({IDENTIFIER}(?:\s*\.\s*{IDENTIFIER})?)\b([^;]*)')
 SQL_REFERENCE = re.compile(rf'\bREFERENCES\s+((?:{IDENTIFIER})(?:\s*\.\s*(?:{IDENTIFIER}))?)', re.I)
@@ -161,8 +161,8 @@ def declared_layouts(path, lines, kind, member):
                     field["position"] = [int(usage[2]), int(usage[3])] if usage[2] else None
             record["fields"].append(field)
         if record:
-            for reference in re.finditer(r"\bPFILE\(([^)]+)\)", line, re.I):
-                for target in reference[1].upper().split():
+            for reference in re.finditer(r"\b(?:PFILE|JFILE)\(([^)]+)\)", line, re.I):
+                for target in re.findall(r"[\w@$#]+(?:[/.][\w@$#]+)?", reference[1].upper()):
                     record["references"].append({"target": target, "line": line_number})
 
 

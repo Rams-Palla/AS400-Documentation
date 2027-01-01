@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 
 from .catalog import DATABASE_KINDS, blank_sql_literals, declared_build_targets, declared_layouts, mask_sql_comments, sql_items
+from .discovery import rpg_access_target
 from .store import digest
 
 SECRET = re.compile(r"""(?i)(\b(?:password|passwd|pwd|api[_-]?key|access[_-]?token|client[_-]?secret|accountkey)\s*(?:[:=]|\()\s*)(?:"[^"]*"|'[^']*'|[^\s;,)>]+)""")
@@ -22,7 +23,6 @@ VALUE_WORDS = {"CAST", "COALESCE", "DECIMAL", "DATE", "TIME", "TIMESTAMP", "NULL
                "CURRENT", "USER", "WITH", "ZONE", "SUBSTR", "SUBSTRING", "TRIM", "CHAR", "VARCHAR",
                "INTEGER", "SMALLINT", "BIGINT", "GRAPHIC", "UPPER", "LOWER", "ROUND", "REPLACE"}
 ENV_SECRET = re.compile(r"(?i)(\bENVVAR\(\s*['\"]?(?:password|passwd|pwd|api[_-]?key|access[_-]?token|client[_-]?secret)['\"]?\s*\).*?\bVALUE\s*\(\s*)(?:'[^']*'|\"[^\"]*\"|[^)]+)")
-RPG_ACCESS = re.compile(r"^\s*(CHAIN|READ|READE|READP|READC|SETLL|WRITE|UPDATE|DELETE|EXFMT)(?:\([A-Z]+\))?\s+([^;]+);", re.I)
 FILE_USE = re.compile(r"^\s*DCL-F\s+([\w@$#]+)", re.I)
 SCREEN_KEY = re.compile(r"\b(CA|CF)(\d\d)\s*\(([^)]*)\)", re.I)
 SELECT = re.compile(r"\bSELECT\s+(.+?)\s+INTO\s+(.+?)\s+FROM\s+", re.I | re.S)
@@ -31,7 +31,8 @@ SQL_CLAUSES = {"where", "join", "on", "group", "order", "having", "fetch", "for"
                "inner", "left", "right", "outer", "cross", "union"}
 SQL_FROM = re.compile(r"\b(?:FROM|JOIN)\s+((?:[\w@$#]+[./])?[\w@$#]+)(?:\s+(?:AS\s+)?"
                       rf"(?!(?:{'|'.join(sorted(SQL_CLAUSES))})\b)([\w@$#]+))?", re.I)
-CRUD = {"CHAIN": "read", "READ": "read", "READE": "read", "READP": "read", "SETLL": "position",
+CRUD = {"CHAIN": "read", "READ": "read", "READE": "read", "READPE": "read", "READP": "read",
+        "SETLL": "position", "SETGT": "position",
         "WRITE": "create", "UPDATE": "update", "DELETE": "delete", "EXFMT": "display", "READC": "display",
         "SQL read": "read", "SQL insert": "create", "SQL update": "update", "SQL delete": "delete"}
 SQL_TARGETS = {
@@ -43,18 +44,6 @@ SQL_TARGETS = {
 SQL_OBJECT = r'(?:"[^"]+"|[\w@$#]+)(?:\s*[./]\s*(?:"[^"]+"|[\w@$#]+))?'
 EXPORTED_PROCEDURE = re.compile(r"^\s*EXPORT\s+SYMBOL\(\s*'([\w$#@.-]+)'", re.I)
 EXTERNAL_PROTOTYPE = re.compile(r"^\s*DCL-PR\s+[\w$#@]+\b[^;]*?\bEXTPROC\(\s*'([\w$#@.-]+)'", re.I)
-
-
-def rpg_access_target(statement):
-    match = RPG_ACCESS.match(statement)
-    if not match:
-        return None
-    operation = match[1].upper()
-    operands = re.findall(r"(?:[^\s()]+|\([^)]*\))+", match[2])
-    offset = 1 if operation in {"CHAIN", "SETLL", "READE"} else 0
-    if len(operands) > offset and re.fullmatch(r"[\w@$#]+", operands[offset]):
-        return operation, operands[offset].upper()
-    return None
 
 
 def normalized_target(target):
@@ -210,19 +199,28 @@ def reconcile_edges(discovery, reviewed, snapshot, *, semantic_review=True):
     def resolve_target(row):
         target = row["target"]
         category = row["category"]
+        if category == "SQL call":
+            return  # Discovery binds only source-declared SQL procedures.
         kinds = (program_kinds if category in {"program call", "program invocation", "program prototype"}
-                 else data_kinds if category in {"file declaration", "record I/O", "logical file base",
-                                               "SQL read", "SQL insert", "SQL update", "SQL delete", "SQL constraint"}
+                 else data_kinds if category in {"file declaration", "record I/O", "record write",
+                                               "record update", "record delete",
+                                               "printer write", "display write", "logical file base",
+                                               "SQL read", "SQL insert", "SQL update", "SQL delete", "SQL constraint",
+                                               "SQL view base", "SQL index base"}
                  else None)
         exact = target.replace("\\", "/").casefold()
         key = normalized_target(target)
         matches = identities.get(exact, set()) | identities.get(key, set())
         basis = "exact exported member or declared build identity"
-        if category == "record I/O" and not matches:
-            matches = record_formats.get(key, set()) & declared_files[row["path"]]
-            basis = "DDS record format in a declared file"
+        if category in {"record I/O", "record write", "record update", "record delete",
+                        "printer write", "display write"}:
+            matches = (matches & declared_files[row["path"]]) | (
+                record_formats.get(key, set()) & declared_files[row["path"]])
+            basis = "file or DDS record format in a declared file"
         if kinds:
             matches = {path for path in matches if snapshot.paths[path]["kind"] in kinds}
+            if category in {"record update", "record delete"}:
+                matches = {path for path in matches if snapshot.paths[path]["kind"] not in {"Printer file", "Display file"}}
         else:
             return
         row["candidate_targets"] = sorted(matches)
@@ -280,7 +278,8 @@ def reconcile_edges(discovery, reviewed, snapshot, *, semantic_review=True):
         if row["category"] == "build member" and (candidate := build_statements.get(
                 (path, row["start"], normalized_target(row["target"])))):
             row.update(resolved=candidate, resolution="export candidate", resolution_basis="build command source file and object type")
-        if row["category"] == "record I/O" and snapshot.paths[path]["kind"] in {"RPG", "RPGLE", "SQLRPGLE"}:
+        if row["category"] in {"record I/O", "record write", "record update", "record delete",
+                               "printer write", "display write"} and snapshot.paths[path]["kind"] in {"RPG", "RPGLE", "SQLRPGLE"}:
             statement = source_lines[path][row["start"] - 1]
             if access := rpg_access_target(statement):
                 operation, target = access
@@ -307,6 +306,11 @@ def reconcile_edges(discovery, reviewed, snapshot, *, semantic_review=True):
                 continue
             source_lines[path] = snapshot.lines(path)
         spans = [snapshot.resolve(key) for key in edge.get("evidence", [])]
+        if edge.get("origin_verification") == "unsupported" or edge.get("resolution") == "unsupported binding":
+            extras.append({**edge, "resolved": "", "resolution": "unsupported binding",
+                           "resolution_basis": edge.get("resolution_basis", "analyst relationship lacks cited statement support"),
+                           "provenance": "rejected agent binding"})
+            continue
         if edge["category"] in SQL_TARGETS:
             locations = sorted(line for line in operation_lines(edge["path"], edge["category"], edge["target"])
                                if any(span and span["path"] == edge["path"] and span["start"] <= line <= span["end"]
@@ -320,7 +324,8 @@ def reconcile_edges(discovery, reviewed, snapshot, *, semantic_review=True):
         edge = {**edge}
         resolve_target(edge)
         matches = [row for row in candidates[signature(edge)]
-                   if any(span and span["path"] == row["path"] and span["start"] <= row["start"] <= span["end"]
+                   if (row["start"] == edge["start"] if edge.get("origin_verification") else True)
+                   and any(span and span["path"] == row["path"] and span["start"] <= row["start"] <= span["end"]
                           for span in spans)]
         if len(matches) == 1:
             row = matches[0]
@@ -686,7 +691,7 @@ def quality_gates(candidate_count, retained, verified, inventory, eligible, anal
                 "numerator": num, "denominator": den, "target": target, "method": method}
 
     results = {
-        "inventory_reconciliation": gate(len(inventory), grading.get("snapshot_files") or len(inventory), 1,
+        "inventory_reconciliation": gate(len(inventory), grading.get("snapshot_files") or 0, 1,
                                           "Unique export paths compared with the recorded snapshot manifest."),
         "eligible_source_analysis": gate(len(analyzed & eligible), len(eligible), .95,
                                          "Eligible members cited by an A1 or A2 finding, or present as an analyzed dependency origin."),

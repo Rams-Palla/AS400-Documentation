@@ -1,12 +1,14 @@
 """Deterministic, persisted inventory and dependency view for a source snapshot."""
 import json
+import re
 from collections import Counter, defaultdict
+from hashlib import file_digest
 from pathlib import Path
 from io import BytesIO
 from zipfile import ZipFile
 
-from .discovery import DDS, PROGRAMS
-from .source_evidence import SOURCE_KINDS, SourceEvidence
+from .discovery import DDS, PROGRAMS, classify, excluded_by_root, export_metadata, source_boundary
+from .source_evidence import SOURCE_KINDS, SPAN_COORDINATES, UNAVAILABLE_SOURCE, SourceEvidence
 from .store import digest
 
 
@@ -39,8 +41,13 @@ def ownership(kind):
     return "A1", ["A2"]
 
 
-def responsibilities(kind, categories=()):
+def responsibilities(kind, categories=(), source_lines=()):
     categories = set(categories)
+    interface_source = any(re.search(
+        r"^\s*(?:\d{6}\s*)?(?:DCL-PI\b|DCL-PR\b|LINKAGE\s+SECTION\b|PROCEDURE\s+DIVISION\s+USING\b|"
+        r"EXPORT\s+SYMBOL\b|CPYFRMIMPF\b|CPYTOIMPF\b)|\b(?:FROMSTMF|TOSTMF)\s*\(",
+        line, re.I) for line in source_lines
+        if line.strip() and not line.lstrip().startswith(("//", "--", "/*", "*>", "#")))
     if kind == "Export manifest":
         return {}
     if kind in PROGRAMS:
@@ -49,34 +56,109 @@ def responsibilities(kind, categories=()):
             result["A1"].append("rules")
         if categories & {"program call", "program invocation", "dynamic call", "batch submission"}:
             result["A1"].append("calls")
-        if categories & {"interface", "interface stream"}:
+        if interface_source or "interface stream" in categories:
             result["A2"] = ["interfaces"]
-        if any(c.startswith("SQL") or c in {"file declaration", "record I/O"} for c in categories):
+        if any(c.startswith("SQL") or c in {"file declaration", "record I/O", "file override"} for c in categories):
             result.setdefault("A2", []).append("database")
         return result
     if kind in {"Other", "Text"}:
         return {"A1": ["interpretation"], "A2": ["classification"]}
     if kind == "Copybook":
-        return {"A1": ["interpretation"], "A2": ["structure"]}
+        return {"A1": ["interpretation"], "A2": ["structure", "interfaces"] if interface_source else ["structure"]}
     if kind in DDS or kind == "Db2 SQL":
         return {"A2": ["database"]}
+    if kind in {"Data fixture", "Interface sample", "Binder"}:
+        return {"A2": ["interfaces"] if interface_source else ["classification"]}
     if ownership(kind)[0] == "A2":
         return {"A2": ["interfaces"]}
     return {"A1": ["interpretation"]}
 
 
 def assigned(sources, path, role):
+    scheduled = getattr(sources, "processing_roles", {}).get(path)
+    if scheduled is not None:
+        return role in scheduled
     policy = getattr(sources, "responsibilities", {}).get(path)
     if policy is None:
         return not (role == "A1" and sources.paths[path]["kind"] in DDS)
     return role in policy
 
 
+def reconcile_files(snapshot, records):
+    """Compare exact ZIP paths and byte hashes with one inventory projection."""
+    rows = defaultdict(list)
+    for row in records:
+        rows[row["path"]].append(row.get("sha256"))
+    by_name = defaultdict(set)
+    for path in rows:
+        by_name[path.casefold()].add(path)
+    duplicate_paths = sorted(path for path, hashes in rows.items() if len(hashes) > 1)
+    conflicting_paths = sorted(path for path, hashes in rows.items()
+                               if len(set(hashes)) > 1 or len(by_name[path.casefold()]) > 1)
+    missing = sorted(snapshot.keys() - rows.keys())
+    unexpected = sorted(rows.keys() - snapshot.keys())
+    mismatches = [{"path": path, "expected": snapshot[path]["sha256"],
+                   "observed": sorted(set(rows[path]), key=lambda value: value or "")}
+                  for path in sorted(snapshot.keys() & rows.keys())
+                  if any(value != snapshot[path]["sha256"] for value in rows[path])]
+    return {"status": "MISMATCH" if any((missing, unexpected, mismatches, duplicate_paths, conflicting_paths)) else "COMPLETE",
+            "missing_paths": missing, "unexpected_paths": unexpected, "hash_mismatches": mismatches,
+            "duplicate_paths": duplicate_paths, "conflicting_paths": conflicting_paths}
+
+
+def reconcile_upstream(files, snapshot):
+    """Account for declared members, with a coverage denominator only for a full inventory."""
+    metadata, declarations, duplicates, complete_inventories, invalid_rows = export_metadata(files)
+    exclusions, boundary_error = source_boundary(files)
+    accepted = {path.casefold(): path for path in snapshot}
+    full_inventory = next(iter(complete_inventories.values()), set())
+    scope_conflict = any(paths != full_inventory for paths in complete_inventories.values())
+    missing, excluded, mismatches = [], [], []
+    for key, locations in sorted(declarations.items()):
+        path = locations[0]["path"]
+        if key not in accepted:
+            target = excluded if excluded_by_root(path, exclusions) else missing
+            target.append(path)
+        elif (expected := metadata.get(key, {}).get("sha256")) and expected.casefold() != snapshot[accepted[key]]["sha256"]:
+            mismatches.append({"path": accepted[key], "expected": expected, "observed": snapshot[accepted[key]]["sha256"]})
+
+    measured = bool(complete_inventories) and not (scope_conflict or invalid_rows or boundary_error
+                                                   or any(row["conflicting"] for row in duplicates))
+    unexpected = sorted(path for key, path in accepted.items()
+                        if measured and key not in full_inventory and classify(path, {}) != "Export manifest")
+    complete = not (missing or unexpected or mismatches or scope_conflict or invalid_rows or boundary_error
+                    or any(row["conflicting"] for row in duplicates))
+    status = "UNMEASURED"
+    if measured:
+        status = "MISMATCH" if not complete else "COMPLETE_WITH_EXCLUSIONS" if exclusions else "COMPLETE"
+    return {"status": status,
+            "required_entries_complete": complete, "complete_declarations": sorted(complete_inventories),
+            "declared_members": len(declarations), "missing_paths": missing, "unexpected_paths": unexpected,
+            "hash_mismatches": mismatches, "duplicate_metadata": duplicates, "invalid_metadata_rows": invalid_rows,
+            "conflicting_inventory_scopes": scope_conflict, "boundary_error": boundary_error,
+            "configured_exclusions": exclusions, "excluded_declared_paths": excluded}
+
+
 def build_manifest(discovery, archive, analyses=None):
     """Build all-file accounting, stable evidence-span IDs and source-backed edges."""
-    analyses = analyses or {}
     sources = SourceEvidence(archive, discovery)
-    files = {row["path"]: row for row in discovery.get("inventory", [])}
+    try:
+        return _build_manifest(discovery, archive, analyses or {}, sources)
+    finally:
+        sources.files.close()
+
+
+def _build_manifest(discovery, archive, analyses, sources):
+    snapshot = {}
+    for path in sorted(sources.files):
+        info = sources.files.archive.getinfo(path)
+        with sources.files.archive.open(info) as stream:
+            snapshot[path] = {"bytes": info.file_size, "sha256": file_digest(stream, "sha256").hexdigest()}
+    discovery_rows = discovery.get("inventory", [])
+    discovery_check = reconcile_files(snapshot, discovery_rows)
+    unverified = set(discovery_check["missing_paths"] + discovery_check["duplicate_paths"] +
+                     discovery_check["conflicting_paths"]) | {row["path"] for row in discovery_check["hash_mismatches"]}
+    files = {row["path"]: row for row in discovery_rows}
     outgoing = defaultdict(list)
     for edge in discovery.get("edges", []):
         outgoing[edge["path"]].append({
@@ -86,65 +168,69 @@ def build_manifest(discovery, archive, analyses=None):
             "certainty": "static candidate" if edge.get("resolution") == "export candidate" else "unresolved",
         })
 
-    processing_by_agent = {}
-    for role, output in analyses.items():
-        processing = output.get("metrics", {}).get("source_processing", {})
-        processing_by_agent[role] = {row["path"]: row for row in processing.get("files", [])}
-
     categories = defaultdict(set)
     for fact in discovery.get("facts", []):
         categories[fact["path"]].add(fact["category"])
     entries = []
-    for path, row in sorted(files.items()):
-        kind = row.get("kind", "Other")
+    for path, member in snapshot.items():
+        row = files.get(path, {}) if path not in unverified else {}
+        kind = row.get("kind") or classify(path, sources.metadata.get(path.casefold(), {}))
         owner, cross_access, *exclusion = ownership(kind)
         is_classified = kind != "Other"
-        evidence_eligible = kind in SOURCE_KINDS and row.get("line_count", 0) > 0
-        spans = list(sources.spans(path)) if path in sources.paths and evidence_eligible else []
-        per_agent = {}
-        for role, records in processing_by_agent.items():
-            if path in records:
-                per_agent[role] = records[path]["status"]
+        encoding = row.get("encoding", "")
+        interface_lines = (sources.lines(path) if kind in PROGRAMS | {"Data fixture", "Interface sample", "Binder", "Copybook"}
+                           and path in sources.paths and path not in unverified else ())
+        duties = responsibilities(kind, categories[path], interface_lines)
+        if exclusion or kind not in SOURCE_KINDS:
+            evidence_status, reason = "excluded", exclusion[0] if exclusion else "Non-source member"
+        elif path in unverified:
+            evidence_status, reason = "decode_failed", "Discovery record did not reconcile with the snapshot"
+        else:
+            evidence_status = sources.source_status(path)
+            reason = {
+                "empty": "The member contains no bytes.",
+                "blank": "The decoded member contains only whitespace or no text.",
+                "evidence_projection_rejected": "Decoded source contains control characters rejected by the evidence policy.",
+                "unsupported_ccsid": encoding,
+                "decode_failed": encoding,
+            }.get(evidence_status)
+        spans = sources.spans(path) if evidence_status == "available" else ()
+        evidence_eligible = bool(spans)
         entries.append({
             "entry_type": "file", "path": path, "name": path.rsplit("/", 1)[-1],
             "extension": path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else "",
-            "bytes": row.get("bytes", 0), "sha256": row.get("sha256"), "source_type": kind,
+            **member, "source_type": kind,
             "classification_status": "CLASSIFIED" if is_classified else "UNRESOLVED",
             "analysis_eligible": evidence_eligible,
-            "disposition": ("ELIGIBLE" if evidence_eligible else "EXCLUDED" if exclusion else
-                            "UNRESOLVED" if not is_classified else "UNRESOLVED"),
-            "responsibilities": responsibilities(kind, categories[path]) if evidence_eligible else {},
+            "disposition": "ELIGIBLE" if evidence_eligible else "EXCLUDED" if evidence_status == "excluded" else "UNRESOLVED",
+            "responsibilities": duties if evidence_eligible else {},
+            "processing_roles": (sorted(set(duties) | ({"A1"} if kind == "Db2 SQL" and evidence_eligible else set())
+                                        | ({"A2"} if kind in PROGRAMS and evidence_eligible else set()))
+                                 if evidence_status != "excluded" else []),
+            "source_evidence_status": evidence_status,
             "classification_reason": "Unrecognized source type, provisional analysis required" if not is_classified else kind,
             "primary_agent": owner, "cross_agent_access": cross_access,
             "ownership_status": "RESOLVED" if owner else "UNRESOLVED",
-            "exclusion_reason": exclusion[0] if exclusion else (None if evidence_eligible else row.get("encoding") or "No source lines"),
+            "exclusion_reason": reason,
             "line_count": row.get("line_count", 0),
-            "evidence_spans": [{"id": span["id"], "start": span["start"], "end": span["end"],
-                                "sha256": span["sha256"],
-                                "processing": {role: next((item["status"] for item in
-                                    records.get(path, {}).get("evidence_span_status", [])
-                                    if item["evidence_id"] == span["id"]), "PENDING")
-                                    for role, records in processing_by_agent.items()}}
+            "evidence_spans": [{key: span[key] for key in ("id", "sha256", *SPAN_COORDINATES) if key in span}
                                for span in spans],
-            "evidence_processing": per_agent,
-            "semantic_analysis": {role: ("CITED_UNVERIFIED" if records.get(path, {}).get("cited_evidence_spans") else
-                                          "PROCESSED_WITHOUT_CITATION" if path in records else "PENDING")
-                                  for role, records in processing_by_agent.items()},
             "dependencies": outgoing.get(path, []),
-            "processing_errors": ([row.get("encoding")] if row.get("bytes", 0) and not row.get("line_count")
-                                  and row.get("encoding") in {"Decode failed", "Binary or unspecified encoding",
-                                                               "Invalid fixed record length"} else []),
+            "processing_errors": [reason] if evidence_status in UNAVAILABLE_SOURCE else [],
         })
 
     directories = [{"entry_type": "directory", "path": path, "classification_status": "CLASSIFIED",
                     "disposition": "CONTAINER", "analysis_eligible": False}
-                   for path in _directories(archive, files)]
+                   for path in _directories(archive, snapshot)]
     entries = sorted([*directories, *entries], key=lambda row: (row["path"].casefold(), row["entry_type"]))
     file_entries = [row for row in entries if row["entry_type"] == "file"]
     counts = Counter(row["disposition"] for row in file_entries)
-    return {
+    manifest_check = reconcile_files(snapshot, file_entries)
+    manifest = {
         "schema": "repository-manifest/v1", "source_sha256": discovery["archive_sha256"],
         "inventory": entries,
+        "source_boundary": {"snapshot_files": snapshot, "discovery": discovery_check, "manifest": manifest_check,
+                            "upstream": reconcile_upstream(sources.files, snapshot)},
         "summary": {"files_discovered": len(file_entries), "directories_discovered": len(directories),
                     "files_classified": sum(row["classification_status"] == "CLASSIFIED" for row in file_entries),
                     "files_unresolved": sum(row["classification_status"] == "UNRESOLVED" for row in file_entries),
@@ -152,39 +238,141 @@ def build_manifest(discovery, archive, analyses=None):
                     "files_excluded": counts["EXCLUDED"], "files_unresolved_disposition": counts["UNRESOLVED"],
                     "evidence_spans": sum(len(row["evidence_spans"]) for row in file_entries),
                     "content_hashes_present": sum(bool(row.get("sha256")) for row in file_entries),
-                    "inventory_complete": len(file_entries) == len(discovery.get("inventory", []))},
-        "manifest_sha256": digest(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()),
+                    "inventory_complete": discovery_check["status"] == manifest_check["status"] == "COMPLETE"},
     }
 
+    _apply_processing(manifest, analyses)
+    manifest["manifest_sha256"] = digest(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode())
+    return manifest
 
-def with_processing(manifest, analyses):
-    """Apply completed per-agent span and citation outcomes to an existing manifest."""
-    from copy import deepcopy
 
-    updated = deepcopy(manifest)
-    reports = {role: {row["path"]: row for row in output.get("metrics", {}).get(
-        "source_processing", {}).get("files", [])} for role, output in analyses.items() if role in {"A1", "A2"}}
+ANALYST_ROLES = ("A1", "A2")
+PROCESSED_SPANS = {"PROCESSED", "PROCESSED_FROM_CACHE"}
+PROCESSED_FILES = {"processed", "processed_from_response_cache"}
+
+
+def processing_required(entry, role):
+    if entry.get("disposition") == "EXCLUDED":
+        return False
+    roles = entry.get("processing_roles", entry.get("responsibilities", {}))
+    if "processing_roles" not in entry and not roles and entry.get("disposition") == "UNRESOLVED":
+        kind = entry.get("source_type")
+        if kind in SOURCE_KINDS:
+            roles = responsibilities(kind)
+    return role in roles
+
+
+def processing_records(output, role):
+    """Index the role ledger, treating duplicate file rows as unverifiable."""
+    report = output.get("metrics", {}).get("source_processing", {})
+    files = report.get("files", []) if isinstance(report, dict) and report.get("agent", role) == role else []
+    records = {}
+    for row in files if isinstance(files, list) else []:
+        if isinstance(row, dict) and isinstance(path := row.get("path"), str):
+            records[path] = None if path in records else row
+    return records
+
+
+def processing_state(entry, role, record):
+    """Verify a role's completion against the immutable file and its expected spans."""
+    if entry.get("disposition") == "EXCLUDED":
+        return "excluded"
+    if not processing_required(entry, role):
+        return "skipped_by_role"
+    source_status = entry.get("source_evidence_status", "available")
+    if source_status != "available":
+        return source_status
+    spans = entry.get("evidence_spans", [])
+    if not spans:
+        return "no_extractable_evidence_spans"
+    if record is None:
+        return "pending"
+    outcomes = span_outcomes(entry, record)
+    if (set(outcomes) == {span["id"] for span in spans}
+            and all(status in PROCESSED_SPANS for status in outcomes.values())
+            and record.get("status") in ("processed", "processed_from_response_cache")):
+        return ("processed_from_response_cache" if all(status == "PROCESSED_FROM_CACHE"
+                                                       for status in outcomes.values()) else "processed")
+    if record.get("status") == "failed" and "FAILED" in outcomes.values() and not (
+            PROCESSED_SPANS & set(outcomes.values())):
+        return "failed"
+    return "incomplete"
+
+
+def span_outcomes(entry, record):
+    """Verify projected ledger outcomes at the expected source coordinates."""
+    if not record or record.get("sha256") != entry.get("sha256"):
+        return {}
+    expected = {span["id"]: span for span in entry.get("evidence_spans", [])}
+    outcomes = {}
+    rows = record.get("evidence_span_status", [])
+    ranges = record.get("submitted_ranges", [])
+    if not isinstance(rows, list) or not isinstance(ranges, list):
+        return outcomes
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("evidence_id"), str) or not isinstance(row.get("status"), str):
+            return {}
+        key = row["evidence_id"]
+        if key in outcomes or key not in expected:
+            return {}
+        outcomes[key] = row["status"]
+    verified = set()
+    for row in ranges:
+        if not isinstance(row, dict) or not isinstance(key := row.get("evidence_id"), str):
+            return {}
+        if key in verified or outcomes.get(key) not in PROCESSED_SPANS:
+            return {}
+        verified.add(key)
+        if any(row.get(coordinate) != expected[key][coordinate]
+               for coordinate in SPAN_COORDINATES if coordinate in expected[key]):
+            outcomes[key] = "MISSING"
+    for key, status in outcomes.items():
+        if status in PROCESSED_SPANS and key not in verified:
+            outcomes[key] = "MISSING"
+    return outcomes
+
+
+def _apply_processing(manifest, analyses):
+    reports = {role: processing_records(analyses.get(role, {}), role) for role in ANALYST_ROLES}
     linked = defaultdict(list)
     for edge in analyses.get("dependency_graph", {}).get("edges", []):
         linked[edge["source"]].append(edge["edge_id"])
-    for entry in updated.get("inventory", []):
+    for entry in manifest.get("inventory", []):
         if entry.get("entry_type") != "file":
             continue
         path = entry["path"]
         entry["relationship_ids"] = linked[path]
-        entry["evidence_processing"] = {role: records[path]["status"] for role, records in reports.items()
-                                         if path in records}
-        entry["semantic_analysis"] = {
-            role: ("CITED_UNVERIFIED" if records.get(path, {}).get("cited_evidence_spans") else
-                   "PROCESSED_WITHOUT_CITATION" if path in records else "PENDING")
-            for role, records in reports.items()}
-        outcomes = {role: {row["evidence_id"]: row["status"] for row in records.get(path, {}).get(
-            "evidence_span_status", [])} for role, records in reports.items()}
-        for span in entry.get("evidence_spans", []):
-            span["processing"] = {}
-            for role, records in reports.items():
-                status = outcomes[role].get(span["id"], "NOT_MEASURED" if not records else "MISSING")
-                span["processing"][role] = status
+        entry["evidence_processing"] = {}
+        entry["semantic_analysis"] = {}
+        for role, records in reports.items():
+            record = records.get(path)
+            state = processing_state(entry, role, record)
+            entry["evidence_processing"][role] = state
+            entry["semantic_analysis"][role] = (
+                "CITED_UNVERIFIED" if record and record.get("sha256") == entry.get("sha256")
+                and record.get("cited_evidence_spans") else
+                "PROCESSED_WITHOUT_CITATION" if state in PROCESSED_FILES else
+                "NOT_APPLICABLE" if state in {"excluded", "skipped_by_role"} else "PENDING")
+            outcomes = span_outcomes(entry, record)
+            for span in entry.get("evidence_spans", []):
+                span.setdefault("processing", {})[role] = (
+                    "SKIPPED_BY_ROLE" if state == "skipped_by_role" else
+                    "PENDING" if state == "pending" else outcomes.get(span["id"], "MISSING"))
+        states = {state for role, state in entry["evidence_processing"].items() if processing_required(entry, role)}
+        if not states:
+            entry["processing_status"] = "excluded" if entry.get("disposition") == "EXCLUDED" else "skipped_by_role"
+        elif len(states) == 1:
+            entry["processing_status"] = states.pop()
+        else:
+            entry["processing_status"] = "processed" if states <= PROCESSED_FILES else "incomplete"
+
+
+def with_processing(manifest, analyses):
+    """Apply verified per-role processing and recorded citation outcomes."""
+    from copy import deepcopy
+
+    updated = deepcopy(manifest)
+    _apply_processing(updated, analyses)
     updated["manifest_sha256"] = digest(json.dumps(updated["inventory"], sort_keys=True,
                                                     separators=(",", ":")).encode())
     return updated
@@ -199,6 +387,7 @@ def dependency_graph(discovery, analyses=None):
              for row in discovery.get("repository_manifest", {}).get("inventory", [])
              for span in row.get("evidence_spans", [])}
     items = list(discovery.get("edges", []))
+    reconciled = {role: [] for role in ANALYST_ROLES}
     static = defaultdict(list)
     for item in items:
         if item.get("resolved"):
@@ -211,32 +400,56 @@ def dependency_graph(discovery, analyses=None):
     for item in items:
         category, target = item["category"], item["target"]
         resolved = item.get("resolved")
-        if item.get("origin") and resolved:
+        if item.get("origin"):
+            cited = [(path, start, end) for key in item.get("evidence", []) if key in spans
+                     for path, start, end in [spans[key]]]
             candidates = [candidate for candidate in static[category, resolved]
-                          if any(path == candidate["path"] and start <= candidate["start"] <= end
-                                 for path, start, end in (spans[key] for key in item.get("evidence", []) if key in spans))]
-            if len({candidate["path"] for candidate in candidates}) == 1:
-                item = dict(item, path=candidates[0]["path"])
-                target = candidates[0]["target"]
-            elif item["path"] == resolved and not candidates:
-                resolved = None
-        matched = resolved in paths and category not in {"dynamic call", "interface stream"}
+                          if candidate["path"] == item["path"] and candidate["target"].casefold() == target.casefold()
+                          and candidate["start"] == item.get("start")
+                          and any(path == candidate["path"] and start <= candidate["start"] <= end
+                                  for path, start, end in cited)] if resolved else []
+            source_checked = item.get("origin_verification") in {
+                "cited deterministic statement", "cited source statement and target identity",
+                "cited target assignment and export identity"}
+            if resolved and not (source_checked or candidates):
+                item = dict(item, resolved="", resolution="unsupported binding",
+                            resolution_basis="analyst target or site lacks a source-backed binding",
+                            origin_verification="unsupported")
+                resolved = ""
+            reconciled[item["origin"]].append({key: value for key, value in item.items() if key != "origin"})
+        matched = (resolved in paths and item.get("resolution", "export candidate" if not item.get("origin") else "")
+                   == "export candidate"
+                   and category not in {"dynamic call", "interface stream"})
         kind = ("internal" if matched else "dynamic" if category == "dynamic call" else
                 "external" if category == "interface stream" else "unresolved")
-        key = (item["path"], category, target, resolved)
+        key = (item["path"], category, target, resolved, item.get("file"))
+        if category == "file override":
+            key += (item["start"],)
         edge = grouped.setdefault(key, {
             "source": item["path"], "target": resolved if matched else target,
             "target_is_export_member": matched, "category": category, "classification": kind,
             "confidence": "static candidate" if matched else "unverified binding",
             "evidence_id": item["id"], "line": item["start"], "evidence": [],
-            "resolution": item.get("resolution") if matched or not resolved else "unresolved"})
+            "resolution": item.get("resolution") if matched or not resolved or
+                          item.get("resolution") == "runtime binding unverified" else "unresolved"})
+        site = {"path": item["path"], "line": item["start"], "end": item.get("end", item["start"])}
+        if site not in edge.setdefault("sites", []):
+            edge["sites"].append(site)
         edge["edge_id"] = digest(json.dumps(key).encode())
         edge["symbol"] = target
+        if item.get("file"):
+            edge["file"] = item["file"]
+        if resolved and not matched:
+            edge["candidate_target_path"] = resolved
+        if item.get("resolution_basis"):
+            edge["resolution_basis"] = item["resolution_basis"]
+        if item.get("origin_verification"):
+            edge["origin_verification"] = item["origin_verification"]
         origin = item.get("origin", "discovery")
         if origin not in edge.setdefault("origins", []):
             edge["origins"].append(origin)
         if matched:
-            bindings[(item["path"], category, target.casefold())].add(resolved)
+            bindings[(item["path"], category, target.casefold(), item["start"])].add(resolved)
         if "discovery" not in edge["origins"]:
             edge["confidence"] = item.get("certainty", "inferred") + " agent finding, runtime unverified"
         if item.get("resolution") == "ambiguous":
@@ -250,7 +463,8 @@ def dependency_graph(discovery, analyses=None):
             if ref not in edge["evidence"]:
                 edge["evidence"].append(ref)
     for edge in grouped.values():
-        edge["conflict"] = len(bindings[edge["source"], edge["category"], edge["symbol"].casefold()]) > 1
+        edge["conflict"] = any(len(bindings[edge["source"], edge["category"], edge["symbol"].casefold(),
+                                           site["line"]]) > 1 for site in edge["sites"])
         if edge["conflict"]:
             edge.update(target_is_export_member=False, resolution="conflict", classification="ambiguous")
     edges = list(grouped.values())
@@ -285,6 +499,7 @@ def dependency_graph(discovery, analyses=None):
                 stack.append((target, 0))
     return {"schema": "dependency-graph/v1", "source_sha256": discovery["archive_sha256"],
             "nodes": nodes, "edges": edges, "cycles": cycles,
+            "reconciled_dependencies": reconciled,
             "summary": {"nodes": len(nodes), "edges": len(edges),
                         "resolved_edges": sum(edge["target_is_export_member"] for edge in edges),
                         "unresolved_edges": sum(not edge["target_is_export_member"] for edge in edges),

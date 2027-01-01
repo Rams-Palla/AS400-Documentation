@@ -1,6 +1,7 @@
 import multiprocessing
 import os
 import tarfile
+import threading
 from contextlib import contextmanager
 from functools import partial
 from io import BytesIO
@@ -298,6 +299,140 @@ def test_ssh_stage_copytree_fallback_preserves_content_and_cleans_workspace(tmp_
     assert len(workspaces) == 2 and all(not path.exists() for path in workspaces)
 
 
+@pytest.mark.parametrize("free, succeeds", [(13, True), (12, False)], ids=["exact", "one-byte-short"])
+def test_ssh_stage_fallback_disk_space_boundary(tmp_path, monkeypatch, free, succeeds):
+    key = tmp_path / "identity"
+    key.write_bytes(b"fixture")
+    destination = tmp_path / "staged"
+    monkeypatch.setattr(stage_module, "MIN_FREE", 10)
+    monkeypatch.setattr(stage_module.shutil, "which", lambda _name: "ssh")
+
+    def transfer(_args, _workspace, payload):
+        (payload / "source.bin").write_bytes(b"123")
+
+    monkeypatch.setattr(stage_module, "_transfer", transfer)
+    monkeypatch.setattr(stage_module, "platform", "win32")
+    original_rename = Path.rename
+
+    def deny_payload_rename(path, target):
+        if path.name == "payload":
+            raise PermissionError("simulated temporary-folder ACL")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", deny_payload_rename)
+    usage_calls = 0
+
+    def disk_usage(_path):
+        nonlocal usage_calls
+        usage_calls += 1
+        return type("Usage", (), {"free": 100 if usage_calls == 1 else free})()
+
+    monkeypatch.setattr(stage_module.shutil, "disk_usage", disk_usage)
+    if succeeds:
+        assert stage_module.stage("host.example", "reader", 22, "/export", destination, key, key) == destination
+        assert (destination / "source.bin").read_bytes() == b"123"
+    else:
+        with pytest.raises(ValueError, match="fallback copy"):
+            stage_module.stage("host.example", "reader", 22, "/export", destination, key, key)
+        assert not destination.exists()
+    assert usage_calls == 2
+
+
+def test_ssh_transfer_drains_excessive_stderr_with_bounded_retention(tmp_path, monkeypatch):
+    tar_bytes = BytesIO()
+    with tarfile.open(fileobj=tar_bytes, mode="w"):
+        pass
+    tar_bytes.seek(0)
+    diagnostics = (b"x" * 40_000) + (b"y" * 20_000) + b" Permission denied "
+
+    class DiagnosticPipe:
+        def __init__(self):
+            self.offset = 0
+        def read(self, size):
+            result = diagnostics[self.offset:self.offset + size]
+            self.offset += len(result)
+            return result
+
+    process = MagicMock(stdout=tar_bytes, stderr=DiagnosticPipe(), returncode=255)
+    process.__enter__.return_value = process
+    process.wait.return_value = 255
+    process.poll.return_value = 255
+    monkeypatch.setattr(stage_module.subprocess, "Popen", Mock(return_value=process))
+    timers = []
+
+    class FakeTimer:
+        def __init__(self, timeout, callback):
+            self.timeout, self.callback = timeout, callback
+            self.started = False
+            self.cancelled = False
+            timers.append(self)
+        def start(self):
+            self.started = True
+        def cancel(self):
+            self.cancelled = True
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(stage_module, "Timer", FakeTimer)
+    with pytest.raises(ValueError, match="authentication or read permissions"):
+        stage_module._transfer(["ssh"], tmp_path, tmp_path / "payload")
+
+    assert process.stderr.offset == len(diagnostics)
+    assert len(timers) == 1
+    assert timers[0].started and timers[0].cancelled
+    process.kill.assert_not_called()
+
+
+def test_ssh_transfer_blocked_extraction_uses_extract_timeout_and_kills_process(tmp_path, monkeypatch):
+    released = threading.Event()
+    entered = threading.Event()
+
+    class BlockedStdout:
+        closed = False
+        def read(self, _size=-1):
+            entered.set()
+            released.wait(2)
+            return b""
+        def close(self):
+            self.closed = True
+
+    stdout = BlockedStdout()
+    process = MagicMock(stdout=stdout, stderr=BytesIO(), returncode=None)
+    process.__enter__.return_value = process
+    process.wait.side_effect = lambda: process.returncode
+    process.poll.side_effect = lambda: process.returncode
+
+    def kill():
+        process.returncode = -9
+        released.set()
+
+    process.kill.side_effect = kill
+    monkeypatch.setattr(stage_module.subprocess, "Popen", Mock(return_value=process))
+    monkeypatch.setattr(stage_module, "SSH_TIMEOUT", 30)
+    monkeypatch.setattr(stage_module, "EXTRACT_TIMEOUT", 0.02)
+    ssh_timers = []
+
+    class FakeSshTimer:
+        def __init__(self, timeout, callback):
+            self.timeout, self.callback = timeout, callback
+            ssh_timers.append(self)
+        def start(self):
+            pass
+        def cancel(self):
+            self.cancelled = True
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(stage_module, "Timer", FakeSshTimer)
+    with pytest.raises(ValueError, match="SSH extraction timed out"):
+        stage_module._transfer(["ssh"], tmp_path, tmp_path / "payload")
+
+    assert entered.is_set()
+    assert stdout.closed
+    process.kill.assert_called_once_with()
+    assert ssh_timers[0].timeout == 30 and ssh_timers[0].cancelled
+
+
 def test_ssh_stage_partial_copy_cleans_up_and_retries(tmp_path, monkeypatch):
     key = tmp_path / "identity"
     key.write_bytes(b"fixture")
@@ -554,3 +689,76 @@ def test_remote_root_exclusions(monkeypatch):
         monkeypatch.setenv("SOURCE_SSH_EXCLUDE_ROOT", invalid)
         with pytest.raises(ValueError, match="SOURCE_SSH_EXCLUDE_ROOT"):
             remote_tar_command("/export")
+
+
+@pytest.mark.parametrize("size,accepted", [(4, True), (5, False)])
+def test_ssh_tar_member_limit_boundaries(tmp_path, monkeypatch, size, accepted):
+    monkeypatch.setattr(stage_module, "MAX_MEMBER", 4)
+    archive_path = tmp_path / "member.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        item = tarfile.TarInfo("nested/source.txt")
+        item.size = size
+        archive.addfile(item, BytesIO(b"x" * size))
+    target = tmp_path / "payload"
+    target.mkdir()
+    if accepted:
+        stage_module._extract_source_tar(archive_path, target)
+        assert (target / "nested/source.txt").stat().st_size == size
+    else:
+        with pytest.raises(ValueError, match="limit"):
+            stage_module._extract_source_tar(archive_path, target)
+        assert not (target / "nested/source.txt").exists()
+
+
+def test_ssh_tar_counts_implicit_parent_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(stage_module, "MAX_FILES", 1)
+    archive_path = tmp_path / "directories.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        for name in ("one/two/file.txt", "three/four/file.txt"):
+            item = tarfile.TarInfo(name)
+            item.size = 0
+            archive.addfile(item, BytesIO())
+    target = tmp_path / "payload"
+    target.mkdir()
+    with pytest.raises(ValueError, match="directory limit"):
+        stage_module._extract_source_tar(archive_path, target)
+    assert not (target / "three/four/file.txt").exists()
+
+
+@pytest.mark.parametrize("limit_kind,over", [
+    ("files", False), ("files", True),
+    ("directories", False), ("directories", True),
+    ("entries", False), ("entries", True),
+], ids=["files-exact", "files-over", "directories-exact", "directories-over",
+       "tar-entries-exact", "tar-entries-over"])
+def test_ssh_tar_count_limits_exact_and_one_over(tmp_path, monkeypatch, limit_kind, over):
+    archive_path = tmp_path / f"{limit_kind}-{over}.tar"
+    if limit_kind == "files":
+        monkeypatch.setattr(stage_module, "MAX_FILES", 2)
+        names = ["one", "two"] + (["three"] if over else [])
+        directory_members = []
+    elif limit_kind == "directories":
+        monkeypatch.setattr(stage_module, "MAX_FILES", 2)
+        names = ["a/one", "b/two"] + (["c/three"] if over else [])
+        directory_members = []
+    else:
+        monkeypatch.setattr(stage_module, "MAX_FILES", 1)
+        names = ["file"]
+        directory_members = ["same", "same"] + (["same"] if over else [])
+    with tarfile.open(archive_path, "w") as archive:
+        for name in directory_members:
+            item = tarfile.TarInfo(name)
+            item.type = tarfile.DIRTYPE
+            archive.addfile(item)
+        for name in names:
+            item = tarfile.TarInfo(name)
+            item.size = 0
+            archive.addfile(item, BytesIO())
+    target = tmp_path / "payload"
+    target.mkdir()
+    if over:
+        expected = "directory limit" if limit_kind == "directories" else "entry or time limit" if limit_kind == "entries" else "file or expanded-size limit"
+        with pytest.raises(ValueError, match=expected):
+            stage_module._extract_source_tar(archive_path, target)
+    else:
+        stage_module._extract_source_tar(archive_path, target)

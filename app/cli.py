@@ -122,7 +122,14 @@ def start(store, args, actor):
     with staging(DATA) as (workspace, bind):
         name, data, origin = snapshot(args.source, workspace=workspace)
         staged = add_source(store, project_id, name, data, origin, actor)
-        project = add_run(store, project_id, [], actor, expected_source=staged["source"], allow_partial=args.allow_partial)
+        reviewed = None
+        if getattr(args, "material_obligations", None):
+            from .reviewed_material import stage_reviewed_material
+
+            reviewed = stage_reviewed_material(store, project_id, staged["source"]["sha256"],
+                                               args.material_obligations.read_bytes())
+        project = add_run(store, project_id, [], actor, expected_source=staged["source"],
+                          allow_partial=args.allow_partial, reviewed_material=reviewed)
         bind(current(project)["id"])
         if hasattr(args, "bind_remote"):
             args.bind_remote(current(project)["id"])
@@ -162,6 +169,14 @@ def decision(store, project, args, actor):
     if args.command in {"promote", "abandon"}:
         payload.update(action=args.command, expected_revision=args.revision,
                        execution_id=args.execution_id, feedback=args.reason)
+    elif args.command == "material-review":
+        from .reviewed_material import stage_reviewed_material
+
+        if args.revision != revision or not args.reason.strip():
+            raise Conflict("Use the current revision and provide a reason for the reviewed-set import.")
+        reviewed = stage_reviewed_material(store, project["id"], run["source"]["sha256"],
+                                           args.file.read_bytes())
+        payload.update(action="import_material_review", review=reviewed, feedback=args.reason)
     elif args.command == "feedback":
         draft = run["artifacts"].get("assembly")
         if not draft or phase != "assembly" or run["status"] != "awaiting_review":
@@ -370,6 +385,14 @@ def parser():
     remote.add_argument("--port", type=int, help="Serve the draft at review and the final release after publication")
     for source_command in (run, remote):
         source_command.add_argument("--allow-partial", action="store_true")
+        source_command.add_argument("--material-obligations", type=Path,
+                                    help="Import an independently reviewed material-obligations JSON file")
+    material_review = commands.add_parser("material-review", help="Import a versioned reviewed obligation set")
+    material_review.add_argument("project")
+    material_review.add_argument("file", type=Path)
+    material_review.add_argument("--revision", type=int, required=True)
+    material_review.add_argument("--reason", required=True)
+    material_review.add_argument("--timeout", type=int, default=900)
     for operation in ("promote", "abandon"):
         control = commands.add_parser(operation)
         control.add_argument("project")

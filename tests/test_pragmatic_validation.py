@@ -228,6 +228,9 @@ def test_printer_record_writes_resolve_without_creating_database_rows():
         target.writestr(printer, "     A          R LABEL\n     A            ITEM         12A\n")
     raw = archive.getvalue()
     discovered = discover(raw)
+    writes = [edge for edge in discovered["edges"] if edge["path"] == path and edge["start"] == 3]
+    assert [(edge["category"], edge["target"], edge["resolved"]) for edge in writes] == [
+        ("printer write", "LABEL", printer)]
     source = SourceEvidence(raw, discovered)
     document = assemble({"name": "Reports"}, discovered, {"claims": [], "gaps": []},
                         {"issues": [], "gaps": []}, source, source)
@@ -240,6 +243,8 @@ def test_rpg_key_operands_remain_distinct_from_opcode_extenders():
 
     assert rpg_access_target("setll ('A') ITEMS;") == ("SETLL", "ITEMS")
     assert rpg_access_target("reade(e) (region : status) ITEMS;") == ("READE", "ITEMS")
+    assert rpg_access_target("setgt (region : status) ITEMS;") == ("SETGT", "ITEMS")
+    assert rpg_access_target("readpe(e) itemId ITEMS;") == ("READPE", "ITEMS")
     assert rpg_access_target("read(e) ITEMS;") == ("READ", "ITEMS")
 
 

@@ -35,6 +35,7 @@ def build_dsi(document, members, snapshot):
         refs = [{"target": ref.get("target"), "line": ref.get("line"),
                  "resolved_path": next((e.get("resolved") for e in document.get("edges", [])
                                          if e.get("path") == layout["path"] and e.get("start") == ref.get("line")
+                                         and e.get("target") == ref.get("target", "").upper()
                                          and e.get("resolved")), None),
                  "qualification": "deterministic declaration"}
                 for ref in layout.get("references", [])]

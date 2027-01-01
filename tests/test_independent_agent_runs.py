@@ -73,6 +73,42 @@ def test_independent_a3_requires_saved_a1_and_a2(monkeypatch):
         workflow.run_agent_independently(store, "project", "A3", "Try without upstream", "tester")
 
 
+def test_independent_a3_recomputes_graph_after_a1_override_before_gate(monkeypatch):
+    project, blobs = project_state()
+    discovery = json.loads(blobs["discovery-artifact"])
+    discovery["inventory"] = [{"path": "MAIN", "kind": "RPGLE"}, {"path": "WORKER", "kind": "RPGLE"}]
+    discovery["edges"] = [{"id": "E1", "path": "MAIN", "start": 2,
+                           "category": "program call", "target": "WORKER",
+                           "resolved": "WORKER", "resolution": "export candidate"}]
+    blobs["discovery-artifact"] = encode(discovery)
+    override = {"claims": [], "gaps": [], "dependencies": [{"id": "S1", "path": "MAIN", "start": 3,
+                "category": "program call", "target": "INVENTED", "resolved": "WORKER",
+                "resolution": "export candidate", "evidence": []}],
+                "metrics": {"validation": {"status": "PASSED"}}}
+    blobs["override-a1"] = encode(override)
+    project["runs"][0]["agent_reruns"] = [{"agent": "A1", "status": "SUCCEEDED", "revision": None,
+        "source_sha256": "source-hash", "artifact_ref": "override-a1", "id": "override"}]
+    store = Store(project, blobs)
+    monkeypatch.setattr(workflow, "check_run_runtime", lambda _run: None)
+    seen = {}
+    from app import agent_validation
+
+    def gate(_discovery, analysis):
+        seen["graph"] = analysis["dependency_graph"]
+        return {"status": "COMPLETE"}
+
+    def run_agent(agent, _discovery, prior, *_args, **_kwargs):
+        seen["prior"] = prior
+        return {"claims": [], "gaps": [], "metrics": {"validation": {"status": "PASSED"}}}
+
+    monkeypatch.setattr(agent_validation, "completeness_gate", gate)
+    monkeypatch.setattr(workflow, "run_agent", run_agent)
+    workflow.run_agent_independently(store, "project", "A3", "Check override", "tester")
+    assert seen["graph"]["summary"]["edges"] == 2
+    assert seen["graph"]["reconciled_dependencies"]["A1"][0]["resolution"] == "unsupported binding"
+    assert seen["prior"][0]["dependencies"][0]["resolved"] == ""
+
+
 def test_agent_run_cli_requires_agent_and_reason():
     args = cli.parser().parse_args(["agent-run", "project", "--agent", "A2", "--reason", "isolated check"])
 

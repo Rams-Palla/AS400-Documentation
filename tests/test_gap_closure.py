@@ -345,6 +345,67 @@ def test_snapshot_boundary_zip_header_rewrites_do_not_double_count_growth(tmp_pa
         assert archive.read("data.dat") == b"header rewrite payload"
 
 
+@pytest.mark.parametrize("size,accepted", [(4, True), (5, False)])
+def test_staged_folder_member_limit_boundaries(tmp_path, monkeypatch, size, accepted):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "member.bin").write_bytes(b"x" * size)
+    monkeypatch.setattr(intake, "MAX_MEMBER", 4)
+    if accepted:
+        assert len(list(intake.staged_files(source))) == 1
+    else:
+        with pytest.raises(ValueError, match="limit"):
+            list(intake.staged_files(source))
+
+
+def test_optional_zip_snapshot_rejects_source_growth_and_removes_partial(tmp_path, monkeypatch):
+    source = tmp_path / "source.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("a.txt", "source")
+    real_open = Path.open
+    mutated = False
+
+    class GrowingReader:
+        def __init__(self, reader):
+            self.reader = reader
+        def __enter__(self):
+            self.reader.__enter__()
+            return self
+        def __exit__(self, *args):
+            return self.reader.__exit__(*args)
+        def fileno(self):
+            return self.reader.fileno()
+        def read(self, size=-1):
+            nonlocal mutated
+            data = self.reader.read(size)
+            if not mutated and data:
+                mutated = True
+                return data + b"x"
+            return data
+
+    def patched_open(path, mode="r", *args, **kwargs):
+        reader = real_open(path, mode, *args, **kwargs)
+        return GrowingReader(reader) if path == source and "r" in mode else reader
+
+    monkeypatch.setattr(Path, "open", patched_open)
+    with pytest.raises(ValueError, match="grew"):
+        intake.snapshot(source, workspace=tmp_path)
+    assert not (tmp_path / "snapshot.zip").exists()
+
+
+def test_optional_zip_snapshot_checks_disk_space_before_copy(tmp_path, monkeypatch):
+    source = tmp_path / "source.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("a.txt", "source")
+    size = source.stat().st_size
+    monkeypatch.setattr(intake, "MIN_FREE", 100)
+    monkeypatch.setattr(intake.shutil, "disk_usage", lambda _path:
+                        type("Usage", (), {"free": 100 + size - 1})())
+    with pytest.raises(ValueError, match="disk space"):
+        intake.snapshot(source, workspace=tmp_path)
+    assert not (tmp_path / "snapshot.zip").exists()
+
+
 def test_cleanup_skips_incomplete_lease_during_registration(tmp_path, monkeypatch):
     root = tmp_path / "source-work"
     source = tmp_path / "repository"
@@ -444,9 +505,11 @@ def test_ssh_error_redaction(tmp_path, monkeypatch):
         from io import BytesIO
         process = MagicMock()
         process.__enter__.return_value = process
-        kwargs["stderr"].write(b"Host key verification failed secret")
+        assert kwargs["stderr"] == stage.subprocess.PIPE
+        process.stderr = BytesIO(b"Host key verification failed secret")
         process.stdout = BytesIO()
         process.wait.return_value = 255
+        process.poll.return_value = 255
         return process
     monkeypatch.setattr(stage.subprocess, "Popen", failed)
     with pytest.raises(ValueError, match="host key") as exc:

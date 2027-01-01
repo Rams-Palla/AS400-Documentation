@@ -154,7 +154,8 @@ def developer_index(doc, snapshot):
     calls = defaultdict(list)
     inbound = defaultdict(list)
     for edge in doc["edges"]:
-        if edge["category"] in {"program call", "program invocation"} and edge["resolved"]:
+        if (edge["category"] in {"program call", "program invocation"}
+                and edge["resolved"] and edge["resolution"] == "export candidate"):
             calls[edge["path"]].append(edge)
             inbound[edge["resolved"]].append(edge)
     access = defaultdict(list)

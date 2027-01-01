@@ -1,0 +1,106 @@
+{
+  "schema": "reviewed-material-obligations/v1",
+  "source_sha256": "337ab03bbfa3951681d84f4c3f0c2b8401b3b1cca9ecbab973d4f24b84db8e5f",
+  "reviewed_scope": {
+    "paths": [
+      "CLMAPP/CLMPGM/QRPGLESRC/CLMAUTH.SQLRPGLE",
+      "CLMAPP/CLMPGM/QRPGLESRC/CLMASSESS.SQLRPGLE",
+      "CLMAPP/CLMPGM/QCLSRC/CLMNIGHT.CLLE",
+      "CLMAPP/CLMPGM/QRPGLESRC/CLMREC.SQLRPGLE",
+      "CLMAPP/CLMPGM/QCLSRC/CLMEXPORT.CLLE"
+    ],
+    "roles": ["A1", "A2"]
+  },
+  "reviewer": null,
+  "reviewed_at": null,
+  "obligations": [
+    {
+      "id": "CLM-DRAFT-001",
+      "roles": ["A1"],
+      "path": "CLMAPP/CLMPGM/QRPGLESRC/CLMAUTH.SQLRPGLE",
+      "sha256": "ac0d74b25cd92aa873b82f51285b0b952a9776d988b614ec1a67ea80caa204a7",
+      "start": 18,
+      "end": 18,
+      "kind": "branch",
+      "proposition": "An inactive request actor is refused authorization",
+      "outcome": "INACTIVE returned"
+    },
+    {
+      "id": "CLM-DRAFT-002",
+      "roles": ["A1"],
+      "path": "CLMAPP/CLMPGM/QRPGLESRC/CLMAUTH.SQLRPGLE",
+      "sha256": "ac0d74b25cd92aa873b82f51285b0b952a9776d988b614ec1a67ea80caa204a7",
+      "start": 21,
+      "end": 22,
+      "kind": "branch",
+      "proposition": "An RA or PQ amount above the actor limit requires a distinct nonblank approver",
+      "outcome": "APPROVAL returned when approver is self or blank"
+    },
+    {
+      "id": "CLM-DRAFT-003",
+      "roles": ["A1"],
+      "path": "CLMAPP/CLMPGM/QRPGLESRC/CLMASSESS.SQLRPGLE",
+      "sha256": "cc77ac5c963e015c554776cefd76a55e3d471636eda9913a95407fa2f76d4e09",
+      "start": 27,
+      "end": 29,
+      "kind": "branch",
+      "proposition": "Net assessment below paid plus pending amounts stops before the CFEAT update",
+      "outcome": "ASSESSFLOOR returned; update skipped"
+    },
+    {
+      "id": "CLM-DRAFT-004",
+      "roles": ["A1"],
+      "path": "CLMAPP/CLMPGM/QRPGLESRC/CLMASSESS.SQLRPGLE",
+      "sha256": "cc77ac5c963e015c554776cefd76a55e3d471636eda9913a95407fa2f76d4e09",
+      "start": 27,
+      "end": 29,
+      "kind": "branch",
+      "proposition": "Assessment that is not below paid plus pending amounts reaches the CFEAT update",
+      "outcome": "CFEAT gross and net update attempted"
+    },
+    {
+      "id": "CLM-DRAFT-005",
+      "roles": ["A1"],
+      "path": "CLMAPP/CLMPGM/QCLSRC/CLMNIGHT.CLLE",
+      "sha256": "9a94d1abf14b720696c79dacac78f0793faffdac465afca00b91252100f4bfd0",
+      "start": 3,
+      "end": 5,
+      "kind": "call",
+      "proposition": "Nightly CL source calls import, batch, then diary programs in that order",
+      "outcome": "CLMIMPORT then CLMBATCH then CLMDIAR called"
+    },
+    {
+      "id": "CLM-DRAFT-006",
+      "roles": ["A2"],
+      "path": "CLMAPP/CLMPGM/QRPGLESRC/CLMREC.SQLRPGLE",
+      "sha256": "623148e841c3ea4d9d7c534ab73a14ee430465e83a15df319ca1ebe32b57b1ef",
+      "start": 19,
+      "end": 20,
+      "kind": "database",
+      "proposition": "Recovery below the cap reaches an increment of CFEAT recovered amount for the claim",
+      "outcome": "CFEAT RECAMT update attempted"
+    },
+    {
+      "id": "CLM-DRAFT-007",
+      "roles": ["A2"],
+      "path": "CLMAPP/CLMPGM/QRPGLESRC/CLMREC.SQLRPGLE",
+      "sha256": "623148e841c3ea4d9d7c534ab73a14ee430465e83a15df319ca1ebe32b57b1ef",
+      "start": 21,
+      "end": 22,
+      "kind": "database",
+      "proposition": "Recovery records an RC movement in CLEDGER after the feature update",
+      "outcome": "CLEDGER RC row insert attempted"
+    },
+    {
+      "id": "CLM-DRAFT-008",
+      "roles": ["A2"],
+      "path": "CLMAPP/CLMPGM/QCLSRC/CLMEXPORT.CLLE",
+      "sha256": "52ef08c585e8354e15dc821dd2ff0f5d179a80d3fbc8e2d83d76d46f46e3f9e2",
+      "start": 3,
+      "end": 5,
+      "kind": "interface",
+      "proposition": "Export copies COUTBOUND to the supplied stream-file path as delimited data with stream CCSID 1208",
+      "outcome": "outbound stream-file export attempted"
+    }
+  ]
+}

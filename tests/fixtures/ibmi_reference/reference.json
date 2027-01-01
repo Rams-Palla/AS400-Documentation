@@ -1,0 +1,38 @@
+{
+  "schema": "independent-source-reference/v1",
+  "source_root": "tests/fixtures/ibmi_reference",
+  "dependencies": [
+    {"id":"D001","path":"QRPGLESRC/RELEASE.RPGLE","start":2,"end":2,"category":"copybook","target":"QRPGLESRC,STATUS","resolution":"export candidate","resolved":"QRPGLESRC/STATUS.CPY","roles":["A1"]},
+    {"id":"D002","path":"QRPGLESRC/RELEASE.RPGLE","start":3,"end":3,"category":"file declaration","target":"STOCK","resolution":"export candidate","resolved":"QDDSSRC/STOCK.PF","roles":["A2"]},
+    {"id":"D003","path":"QRPGLESRC/RELEASE.RPGLE","start":4,"end":4,"category":"program call","target":"RESERVE","resolution":"export candidate","resolved":"QRPGLESRC/RESERVE.RPGLE","roles":["A1"]},
+    {"id":"D004","path":"QRPGLESRC/RELEASE.RPGLE","start":6,"end":6,"category":"record I/O","target":"STOCK","resolution":"export candidate","resolved":"QDDSSRC/STOCK.PF","roles":["A2"]},
+    {"id":"D005","path":"QCLSRC/RUN.CLLE","start":2,"end":2,"category":"program call","target":"RELEASE","resolution":"export candidate","resolved":"QRPGLESRC/RELEASE.RPGLE","roles":["A1"]},
+    {"id":"D006","path":"QCLSRC/RUN.CLLE","start":3,"end":3,"category":"program call","target":"MISSINGPGM","resolution":"unresolved","resolved":"","roles":["A1"]},
+    {"id":"D007","path":"QDDSSRC/STOCKBYID.LF","start":1,"end":1,"category":"logical file base","target":"STOCK","resolution":"export candidate","resolved":"QDDSSRC/STOCK.PF","roles":["A2"]},
+    {"id":"D008","path":"QSQLSRC/ORDERLOG.SQL","start":2,"end":2,"category":"SQL read","target":"ORDERLOG","resolution":"export candidate","resolved":"QSQLSRC/ORDERLOG.SQL","roles":["A2"]},
+    {"id":"D009","path":"QSQLSRC/ORDERLOG.SQL","start":3,"end":3,"category":"SQL update","target":"ORDERLOG","resolution":"export candidate","resolved":"QSQLSRC/ORDERLOG.SQL","roles":["A2"]},
+    {"id":"D010","path":"QSQLSRC/ORDERLOG.SQL","start":4,"end":4,"category":"SQL insert","target":"ORDERLOG","resolution":"export candidate","resolved":"QSQLSRC/ORDERLOG.SQL","roles":["A2"]},
+    {"id":"D011","path":"QSQLSRC/ORDERLOG.SQL","start":5,"end":5,"category":"SQL delete","target":"ORDERLOG","resolution":"export candidate","resolved":"QSQLSRC/ORDERLOG.SQL","roles":["A2"]},
+    {"id":"D012","path":"QCLSRC/DEPEND.CLLE","start":2,"end":3,"category":"program call","target":"RELEASE","resolution":"export candidate","resolved":"QRPGLESRC/RELEASE.RPGLE","roles":["A1"]},
+    {"id":"D013","path":"QCLSRC/DEPEND.CLLE","start":4,"end":5,"category":"batch submission","target":"RESERVE","resolution":"export candidate","resolved":"QRPGLESRC/RESERVE.RPGLE","roles":["A1"]},
+    {"id":"D014","path":"QCLSRC/DEPEND.CLLE","start":6,"end":6,"category":"dynamic call","target":"&NEXT","resolution":"unresolved","resolved":"","roles":["A1"]},
+    {"id":"D015","path":"QCLSRC/DEPEND.CLLE","start":7,"end":7,"category":"batch submission","target":"&NEXT","resolution":"unresolved","resolved":"","roles":["A1"]},
+    {"id":"D016","path":"QCLSRC/DEPEND.CLLE","start":8,"end":8,"category":"file override","file":"STOCK","target":"QDDSSRC/STOCK","resolution":"export candidate","resolved":"QDDSSRC/STOCK.PF","roles":["A2"]},
+    {"id":"D017","path":"QCLSRC/DEPEND.CLLE","start":9,"end":9,"category":"file override","file":"LOCAL","target":"&SOURCE","resolution":"unresolved","resolved":"","roles":["A2"]},
+    {"id":"D018","path":"QCLSRC/DEPEND.CLLE","start":10,"end":10,"category":"program call","target":"RELEASE","resolution":"export candidate","resolved":"QRPGLESRC/RELEASE.RPGLE","roles":["A1"]},
+    {"id":"D019","path":"QCLSRC/DEPEND.CLLE","start":13,"end":13,"category":"file override","file":"STOCK","target":"*LIBL/STOCK","resolution":"unresolved","resolved":"","roles":["A2"]},
+    {"id":"D020","path":"QCLSRC/DEPEND.CLLE","start":14,"end":14,"category":"program call","target":"QRPGLESRC/RELEASE","resolution":"export candidate","resolved":"QRPGLESRC/RELEASE.RPGLE","roles":["A1"]},
+    {"id":"D021","path":"QCLSRC/DEPEND.CLLE","start":15,"end":15,"category":"program call","target":"UNKNOWN/RELEASE","resolution":"unresolved","resolved":"","roles":["A1"]},
+    {"id":"D022","path":"QCLSRC/DEPEND.CLLE","start":16,"end":16,"category":"file override","file":"&FILE","target":"QDDSSRC/STOCK","resolution":"unresolved","resolved":"","roles":["A2"]},
+    {"id":"D023","path":"QCLSRC/DEPEND.CLLE","start":17,"end":17,"category":"dynamic call","target":"&LIB/RELEASE","resolution":"unresolved","resolved":"","roles":["A1"]},
+    {"id":"D024","path":"QCLSRC/DEPEND.CLLE","start":18,"end":18,"category":"file override","file":"STOCK","target":"QDDSSRC/&FILE","resolution":"unresolved","resolved":"","roles":["A2"]},
+    {"id":"D025","path":"QCLSRC/DEPEND.CLLE","start":19,"end":19,"category":"batch submission","target":"&LIB/RESERVE","resolution":"unresolved","resolved":"","roles":["A1"]}
+  ],
+  "assertions": [
+    {"id":"B001","path":"QRPGLESRC/RELEASE.RPGLE","start":4,"end":4,"proposition":"sufficient stock requests reservation","outcome":"reservation requested","roles":["A1","A3"]},
+    {"id":"B002","path":"QRPGLESRC/RELEASE.RPGLE","start":4,"end":4,"proposition":"shortage prevents reservation request","outcome":"reservation not requested","roles":["A1","A3"]},
+    {"id":"B003","path":"QRPGLESRC/RELEASE.RPGLE","start":5,"end":5,"proposition":"shortage sets rejected status","outcome":"rejected","roles":["A1","A3"]},
+    {"id":"B004","path":"QSQLSRC/ORDERLOG.SQL","start":3,"end":3,"proposition":"order log quantity increases by requested amount","outcome":"quantity increased","roles":["A2","A3"]},
+    {"id":"B005","path":"QSQLSRC/ORDERLOG.SQL","start":5,"end":5,"proposition":"matching order log row is removed","outcome":"row removed","roles":["A2","A3"]}
+  ]
+}

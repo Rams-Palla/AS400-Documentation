@@ -14,6 +14,7 @@ from .progress import report
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .agent_validation import claim_identity, validate_agent_output
 from .catalog import feature_key
 from .completeness import coverage_ledger
 from .config import AGENT_RUNTIME, ROOT
@@ -60,6 +61,8 @@ class EvidenceLocation(Contract):
     start: int = Field(ge=1)
     end: int = Field(ge=1)
     role: Literal["direct", "context", "declaration", "caller", "runtime"]
+    effect: str | None = None
+    condition: str | None = None
 
 
 class CalculationInput(Contract):
@@ -167,10 +170,43 @@ class Dependency(Contract):
     target_path: str | None
     certainty: Certainty
     evidence: list[str]
+    # Optional statement coordinates preserve older model responses.
+    start: int | None = None
+    end: int | None = None
+    column: int | None = None
+    file: str | None = None
+
+
+class MaterialObservation(Contract):
+    path: str
+    start: int = Field(ge=1)
+    end: int = Field(ge=1)
+    kind: Literal["branch", "outcome", "call", "database", "interface"]
+    proposition: str
+    outcome: str
+    status: Literal["supported", "unresolved", "not_applicable"]
+    claim_index: int | None = Field(default=None, ge=1)
+    # Optional on disk for pre-anchor responses. New supported observations
+    # must identify their direct source and the exact structured effect.
+    evidence_id: str | None = None
+    condition: str | None = None
+    action: str | None = None
+    # A correction may explicitly identify one observation in its prior attempt.
+    # The runner accepts the link only after independently validating both facts.
+    replaces_observation_index: int | None = Field(default=None, ge=1)
+    superseded_by: str | None = None
+    # Set by the runner after model validation; retained in response caches.
+    observation_index: int | None = Field(default=None, ge=1)
+    origin_batch: str | None = None
+    original_claim_index: int | None = Field(default=None, ge=1)
+    claim_exclusion_reason: str | None = None
+    reason: str | None = None
 
 
 class SourceAnalysisOutput(SourceAuthorOutput):
     dependencies: list[Dependency]
+    material_observations: list[MaterialObservation] = Field(default_factory=list)
+    historical_material_observations: list[MaterialObservation] = Field(default_factory=list)
 
 
 class AgentContext(Contract):
@@ -284,7 +320,7 @@ def local_author(discovery, analyses, feedback, *, include_static=True):
     seen = set()
     for output in analyses:
         for entry in output["claims"]:
-            key = (entry["section"], entry["text"], tuple(entry["evidence"]))
+            key = claim_identity(entry)
             if key not in seen:
                 seen.add(key)
                 claims.append({k: entry[k] for k in ("section", "text", "evidence", "certainty", "feature", "heading", "detail")
@@ -350,7 +386,230 @@ def invalid_citations(claims, context, sources):
     return invalid
 
 
-async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_rate=None, allow_partial=False):
+def valid_citation_baseline(value, accepted, invalid, primary=None, batch=None):
+    """Keep valid findings and retain detached observations for an auditable retry."""
+    claims = [claim for index, claim in enumerate(accepted) if index not in invalid
+              and (primary is None or primary.intersection(claim["evidence"]))]
+    positions = {id(claim): index for index, claim in enumerate(claims, 1)}
+    observations = []
+    for observation_index, row in enumerate(value.get("material_observations", []), 1):
+        index = row.get("claim_index")
+        original = value["claims"]
+        if index and index <= len(original) and id(original[index - 1]) in positions:
+            observations.append({**row, "observation_index": row.get("observation_index") or observation_index,
+                                 "origin_batch": row.get("origin_batch") or (str(batch) if batch is not None else None),
+                                 "original_claim_index": row.get("original_claim_index") or index,
+                                 "claim_index": positions[id(original[index - 1])],
+                                 "claim_exclusion_reason": None})
+        elif index is None:
+            observations.append(row)
+    return {"claims": claims, "material_observations": observations,
+            "historical_material_observations": value.get("historical_material_observations", []),
+            "dependencies": value.get("dependencies", [])}
+
+
+def preserve_citation_baseline(value, accepted, baseline, sources=None):
+    """Retain prior valid findings without changing any source coordinate."""
+    claims = baseline["claims"]
+    # Pair duplicates one-to-one. Collapsing two equal observations could
+    # otherwise turn an ambiguous v2 review into a unique match.
+    positions = defaultdict(deque)
+    for index, claim in enumerate(accepted, 1):
+        positions[claim_identity(claim)].append(index)
+    mapped = []
+    for claim in claims:
+        key = claim_identity(claim)
+        if positions[key]:
+            mapped.append(positions[key].popleft())
+        else:
+            accepted.append(claim)
+            mapped.append(len(accepted))
+    detached = []
+    available = list(value["material_observations"])
+    for row in baseline["material_observations"]:
+        if row.get("claim_index") is None:
+            detached.append(row)
+            continue
+        retained = {**row, "claim_index": mapped[row["claim_index"] - 1], "claim_exclusion_reason": None}
+        keys = ("claim_index", "path", "start", "end", "kind", "proposition", "outcome", "status",
+                "evidence_id", "condition", "action")
+        existing = next((item for item in available
+                         if all(item.get(key) == retained.get(key) for key in keys)), None)
+        if existing is not None:
+            available.remove(existing)
+            existing.update({key: retained[key] for key in
+                             ("observation_index", "origin_batch", "original_claim_index", "claim_exclusion_reason")})
+        else:
+            value["material_observations"].append(retained)
+    history = value.setdefault("historical_material_observations", [])
+    for row in baseline.get("historical_material_observations", []):
+        if row not in history:
+            history.append(row)
+    preserve_unresolved(value, detached, available, sources)
+    for edge in baseline["dependencies"]:
+        if edge not in value["dependencies"]:
+            value["dependencies"].append(edge)
+
+
+def link_material_observations(value, accepted, sections, current, primary, invalid_claims, batch=None):
+    """Preserve model indexes and explain why an observation lost its claim."""
+    original = value["claims"]
+    positions = {id(claim): index for index, claim in enumerate(accepted, 1)}
+    invalid_ids = {id(claim) for claim in invalid_claims}
+    linked = []
+    for observation_index, row in enumerate(value.get("material_observations", []), 1):
+        index = row.get("claim_index")
+        reason = None
+        claim = original[index - 1] if isinstance(index, int) and 1 <= index <= len(original) else None
+        if index is None:
+            reason = "no_claim_index"
+        elif claim is None:
+            reason = "claim_index_out_of_range"
+        elif claim["section"] not in sections:
+            reason = "claim_outside_assigned_sections"
+        elif not claim["evidence"] or not set(claim["evidence"]) <= current:
+            reason = "claim_evidence_not_available"
+        elif id(claim) in invalid_ids:
+            reason = "invalid_claim_citation"
+        elif not primary.intersection(claim["evidence"]):
+            reason = "claim_lacks_primary_evidence"
+        elif id(claim) not in positions:
+            reason = "claim_excluded"
+        linked.append({**row, "observation_index": observation_index,
+                       "origin_batch": str(batch) if batch is not None else None,
+                       "original_claim_index": index,
+                       "claim_index": positions.get(id(claim)) if reason is None else None,
+                       "claim_exclusion_reason": reason})
+    value["material_observations"] = linked
+
+
+def validate_material_observations(value, accepted, context, sources, *, strict=True):
+    """Check linked observations against this request only, without reviewed answers."""
+    from .material_obligations import _direct_support_reason
+
+    defects = {}
+    member = getattr(sources, "paths", {}).get(context.scope, {})
+    references = {key: ref for key in {key for claim in accepted for key in claim["evidence"]}
+                  if (ref := sources.resolve(key)) and ref.get("id") == key}
+    for number, row in enumerate(value.get("material_observations", []), 1):
+        if row["status"] != "supported":
+            continue
+        index = row.get("claim_index")
+        claim = accepted[index - 1] if index and 1 <= index <= len(accepted) else None
+        if not claim:
+            reason = row.get("claim_exclusion_reason") or "no_accepted_claim"
+        elif claim["section"] not in context.sections:
+            reason = "claim_outside_assigned_sections"
+        elif not claim["evidence"] or not set(claim["evidence"]) <= references.keys():
+            reason = "claim_evidence_not_available"
+        elif (row["path"] != context.scope or not row["proposition"].strip() or not row["outcome"].strip()
+              or not 1 <= row["start"] <= row["end"] <= member.get("line_count", row["end"])):
+            reason = "invalid_observation_identity"
+        else:
+            ref = references.get(row.get("evidence_id"), {})
+            reason = _direct_support_reason(claim, {**row, "sha256": member.get("sha256", ref.get("sha256"))},
+                                            references, strict=strict)
+        if reason:
+            defects[number] = reason
+    return defects
+
+
+def unresolved_material(value, defects):
+    """Detach unsupported links while retaining original indexes and a local reason."""
+    rejected, supported = set(), set()
+    for number, row in enumerate(value.get("material_observations", []), 1):
+        if number in defects:
+            rejected.add(row.get("claim_index"))
+            row.update(status="unresolved", reason=defects[number], claim_index=None,
+                       claim_exclusion_reason=defects[number])
+        elif row["status"] == "supported":
+            supported.add(row["claim_index"])
+    return rejected - supported - {None}
+
+
+def preserve_unresolved(value, prior, available, sources=None):
+    """Keep rejected attempts unless one explicit, verified replacement supersedes each."""
+    used = set()
+    history = value.setdefault("historical_material_observations", [])
+    prior_keys = Counter((row.get("origin_batch"), row.get("observation_index")) for row in prior)
+    for row in prior:
+        prior_key = (row.get("origin_batch"), row.get("observation_index"))
+        candidates = [(index, new) for index, new in enumerate(available)
+                      if index not in used and new.get("status") == "supported"
+                      and new.get("claim_index") is not None
+                      and new.get("replaces_observation_index") == row.get("observation_index")
+                      and new.get("origin_batch") == f"{row.get('origin_batch')}r"]
+        # Retirement requires the same material outcome as well as the same
+        # source site and guard. A contradictory attempt stays unresolved.
+        anchors = ("path", "start", "end", "kind", "evidence_id", "condition", "action", "outcome")
+        ref = sources.resolve(row.get("evidence_id")) if sources is not None else None
+        source_valid = bool(ref and ref.get("id") == row.get("evidence_id")
+                            and ref.get("path") == row.get("path") and ref.get("sha256")
+                            and ref["start"] <= row.get("start", 0) <= row.get("end", 0) <= ref["end"]
+                            and (not row.get("sha256") or row["sha256"] == ref["sha256"]))
+        if (prior_keys[prior_key] == 1 and isinstance(row.get("origin_batch"), str)
+                and row["origin_batch"] and not row["origin_batch"].endswith("r")
+                and isinstance(row.get("observation_index"), int)
+                and row["observation_index"] > 0 and len(candidates) == 1 and source_valid
+                and all(row.get(key) == candidates[0][1].get(key) for key in anchors)):
+            index, replacement = candidates[0]
+            used.add(index)
+            history.append({**row, "superseded_by":
+                f"{replacement['origin_batch']}:{replacement['observation_index']}"})
+        else:
+            value["material_observations"].append(row)
+
+
+def check_analyst_batch(value, accepted, invalid, context, current, sources, batch):
+    """Filter citations and check each model link before a batch can enter the cache."""
+    primary = {key for key in current if (ref := sources.resolve(key)) and ref["path"] == context.scope}
+    invalid_claims = [accepted[index] for index in invalid]
+    scoped = [claim for index, claim in enumerate(accepted)
+              if index not in invalid and primary.intersection(claim["evidence"])]
+    link_material_observations(value, scoped, context.sections, current, primary, invalid_claims, batch)
+    defects = validate_material_observations(value, scoped, context, sources)
+    unsupported = unresolved_material(value, defects)
+    diagnoses = [f"observation[{number}]={reason}" for number, reason in defects.items()]
+    if len(scoped) + len(invalid) != len(value["claims"]):
+        diagnoses.append("claim_outside_assigned_section_or_evidence")
+    value["claims"] = scoped
+    value["dependencies"], rejected = scoped_dependencies(value["dependencies"], context, current, sources)
+    for row in rejected:
+        diagnoses.append(f"dependency[{row['candidate_index']}]={row['reason']}")
+    return diagnoses, unsupported
+
+
+def scoped_dependencies(candidates, context, current, sources):
+    """Keep the model's first citation as the proposed origin; never reverse an edge."""
+    accepted, diagnostics = [], []
+    for index, edge in enumerate(candidates, 1):
+        evidence = edge.get("evidence") or []
+        if not evidence or not set(evidence) <= current or not edge.get("target", "").strip():
+            reason = "invalid_evidence_id_or_target"
+        else:
+            origin = sources.resolve(evidence[0])
+            if origin is None or origin["path"] != context.scope:
+                reason = "first_citation_is_not_primary_origin"
+            else:
+                origin_spans = [span for key in evidence
+                                if (span := sources.resolve(key)) and span["path"] == origin["path"]]
+                start = edge.get("start")
+                end = edge.get("end") if edge.get("end") is not None else start
+                reason = ("statement_site_outside_cited_origin_spans" if
+                          (start is None and end is not None) or (start is not None and
+                          (not isinstance(start, int) or not isinstance(end, int) or
+                           not any(span["start"] <= start <= end <= span["end"]
+                                   for span in origin_spans))) else None)
+        if reason:
+            diagnostics.append({"candidate_index": index, "reason": reason,
+                                "first_evidence_id": evidence[0] if evidence else None})
+        else:
+            accepted.append(edge)
+    return accepted, diagnostics
+
+
+async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_rate=None, allow_partial=False,
+                          trial_transport=None):
     from .operation_model import CanonicalSynthesis, SCOPE
     from .workflow_narratives import NARRATIVE_INSTRUCTIONS, NARRATIVE_SCOPE, NarrativeOutput
 
@@ -362,6 +621,7 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
     signatures = {}
     lifecycle = assets[3]
     default_schema = output_contract(agent_id, sources is not None)
+    analyst = sources is not None and agent_id in {"A1", "A2"}
     totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": None,
               "model": settings["primary"], "cache_hits": 0, "execution_events": [],
               "tool_invocations": 0, "tool_call_details": [], "source_tool_reads": []}
@@ -374,6 +634,7 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
     work = enumerate(contexts, 1)
     timed_out = set()
     correction_keys = {}
+    correction_baselines = {}
     async with AsyncExitStack() as resources:
         agent = None
         while (item := pending.popleft() if pending else next(work, None)) is not None:
@@ -400,6 +661,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             if cache:
                 store, folder = cache
                 inputs = [agent_id, "direct", "provider-token-limits", settings, schema.model_json_schema(), payload]
+                if batch_number in correction_baselines:
+                    inputs.append(digest(encode(correction_baselines[batch_number])))
                 prompt_files = [ROOT / "app" / name for name in ("agent_runner.py", "direct.py")]
                 prompt_signature = digest(encode([(path.name, digest(path.read_bytes())) for path in prompt_files]))
                 inputs += ["request-prompt-code-v2", prompt_signature, policy]
@@ -433,11 +696,26 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                         totals["component_cache_hits"] = totals.get("component_cache_hits", 0) + 1
                     else:
                         cached = schema.model_validate_json(store.read(key)).model_dump()
-                    if agent_id == "A3" and invalid_citations(cached.get("claims", []), context, sources):
+                    invalid_cached = invalid_citations(cached.get("claims", []), context, sources)
+                    if invalid_cached:
                         totals["execution_events"].append({**activity, "status": "invalid_cached_citations"})
-                        # Both stores are immutable. Keep the original for audit and
-                        # bind its replacement to the exact rejected response.
-                        key = f"{folder}/A3/{digest(encode([fingerprint, cached, 'citation-repair']))}.json"
+                        # Bind the replacement to the immutable original before
+                        # detaching invalid links in the in-memory baseline.
+                        key = f"{folder}/{agent_id}/{digest(encode([fingerprint, cached, 'citation-repair']))}.json"
+                        if analyst:
+                            primary = {ref["id"] for ref in context.evidence if ref["path"] == context.scope}
+                            defects = validate_material_observations(cached, cached["claims"], context, sources,
+                                                                     strict=False)
+                            for number, row in enumerate(cached.get("material_observations", []), 1):
+                                if row.get("claim_index") and row["claim_index"] - 1 in invalid_cached:
+                                    defects[number] = "invalid_claim_citation"
+                                row["original_claim_index"] = row.get("original_claim_index") or row.get("claim_index")
+                                row["observation_index"] = row.get("observation_index") or number
+                                row["origin_batch"] = row.get("origin_batch") or str(batch_number)
+                            unsupported = unresolved_material(cached, defects)
+                            correction_baselines[batch_number] = valid_citation_baseline(
+                                cached, cached["claims"], invalid_cached | {n - 1 for n in unsupported},
+                                primary, batch_number)
                         cached = None
                         if store.exists(key):
                             replacement = schema.model_validate_json(store.read(key)).model_dump()
@@ -446,6 +724,21 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                 else:
                     cached = None
                 if cached is not None:
+                    if analyst:
+                        if baseline := correction_baselines.pop(batch_number, None):
+                            preserve_citation_baseline(cached, cached["claims"], baseline, sources)
+                        cached["material_observations"] = [
+                            {**row, "observation_index": row.get("observation_index") or index,
+                             "origin_batch": row.get("origin_batch") or str(batch_number),
+                             "claim_exclusion_reason": row.get("claim_exclusion_reason") or
+                             ("unlinked_in_cached_response" if row.get("claim_index") is None else None)}
+                            for index, row in enumerate(cached.get("material_observations", []), 1)]
+                        defects = validate_material_observations(cached, cached["claims"], context, sources,
+                                                                 strict=False)
+                        for index in unresolved_material(cached, defects):
+                            cached["claims"][index - 1]["certainty"] = "unresolved"
+                        if defects:
+                            cached["gaps"].append(f"{agent_id} material review required for cached batch {batch_number}.")
                     if batch_number in correction_keys:
                         store.put(correction_keys.pop(batch_number), encode(cached))
                     output_refs = sorted({evidence_id for claim in cached.get("claims", [])
@@ -453,13 +746,14 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                     totals["execution_events"].append({**activity, "status": "response_cache_hit",
                         "response_cache_ref": key, "output_claim_count": len(cached.get("claims", [])),
                         "output_evidence_ids": output_refs, "tool_invocations": []})
-                    outputs.append(cached)
+                    outputs.append({**cached, "_batch": str(batch_number)})
                     totals["cache_hits"] += 1
                     report("batch_cache_hit", **batch)
                     continue
                 response_key = key
             if agent is None:
-                agent = await resources.enter_async_context(DirectAgent(agent_id, settings))
+                agent = await resources.enter_async_context(DirectAgent(
+                    agent_id, settings, **(trial_transport or {})))
             estimate = ceil(len(payload_bytes) / 3)
             delay = max(0, remaining - time.monotonic())
             if delay >= 1:
@@ -470,11 +764,24 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
             record("agent.model_runs", 1, {"agent": agent_id}, kind="counter")
             try:
                 report("request_started", **batch)
+                if analyst and str(batch_number).endswith("r") and (trial_transport or {}).get("retry_marker"):
+                    trial_transport["retry_marker"]()
                 result = await agent.invoke(payload, sources=sources)
             except DirectModelError as exc:
                 report("request_failed", **batch, error_type=type(exc).__name__,
                        cause_type=type(exc.__cause__).__name__ if exc.__cause__ else None)
                 totals["failed_invocations"] = totals.get("failed_invocations", 0) + 1
+                if (analyst and str(batch_number).endswith("r") and batch_number in correction_baselines
+                        and isinstance(exc, (StructuredOutputError, ModelInvocationTimeout))):
+                    baseline = correction_baselines.pop(batch_number)
+                    retained = {"claims": [], "dependencies": [], "material_observations": [], "_batch": str(batch_number),
+                                "gaps": [f"{agent_id} material review required for batch {batch_number}: "
+                                         "correction could not be completed."]}
+                    preserve_citation_baseline(retained, retained["claims"], baseline, sources)
+                    outputs.append(retained)
+                    totals["execution_events"].append({**activity, "status": "unresolved",
+                                                        "error_type": type(exc).__name__})
+                    continue
                 if (isinstance(exc, (StructuredOutputError, ModelInvocationTimeout)) and sources is not None
                         and agent_id in {"A1", "A2"} and len(context.evidence) > 1):
                     primary = [ref for ref in context.evidence if ref["path"] == context.scope]
@@ -519,7 +826,8 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                                                         "error_type": type(exc).__name__})
                     outputs.append({"claims": [], "gaps": [
                         f"{agent_id} could not finish a scoped refinement for {context.scope} ({type(exc).__name__})."],
-                        **({"dependencies": []} if agent_id in {"A1", "A2"} else {})})
+                        **({"dependencies": [], "material_observations": []} if agent_id in {"A1", "A2"} else {}),
+                        "_batch": str(batch_number)})
                     continue
                 totals["execution_events"].append({**activity, "status": "failed",
                                                     "error_type": type(exc).__name__})
@@ -546,15 +854,29 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                     "tool_invocations": result.tool_calls})
                 outputs.append(value)
                 continue
-            for name in ("claims", "gaps", "issues", "verdicts"):
+            for name in ("claims", "material_observations", "gaps", "issues", "verdicts"):
                 if name in value:
                     value[name] = redact_record(value[name])
+            if analyst:
+                # Only reconciliation may create audit history; ignore model-supplied history.
+                value["historical_material_observations"] = []
+                for observation in value["material_observations"]:
+                    # Historical disposition belongs to the deterministic runner.
+                    observation["superseded_by"] = None
+                    if not str(batch_number).endswith("r"):
+                        observation["replaces_observation_index"] = None
             current = {item["id"] for item in context.evidence} | set(result.source_reads)
             accepted = [entry for entry in value["claims"] if entry["section"] in context.sections
+                        and (not analyst or entry["section"] in assets[0]["sections"])
                         and entry["evidence"] and set(entry["evidence"]) <= current]
-            invalid = invalid_citations(accepted, context, sources) if agent_id == "A3" else set()
+            invalid = invalid_citations(accepted, context, sources)
             discarded_all = bool(value["claims"] and not accepted and agent_id == "A3" and context.evidence)
-            if (invalid or discarded_all) and not str(batch_number).endswith("r"):
+            diagnoses = []
+            if analyst:
+                diagnoses, unsupported = check_analyst_batch(value, accepted, invalid, context, current,
+                                                             sources, batch_number)
+                accepted = value["claims"]
+            if (invalid or discarded_all or diagnoses) and not str(batch_number).endswith("r"):
                 correction = "Return only assigned section IDs and cite exactly the supplied evidence identifiers."
                 if invalid:
                     correction += (" Regenerate this batch. Each evidence_location must reference an ID in its"
@@ -562,30 +884,50 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                                    " Report a gap if the source cannot support the claim.")
                 if cache:
                     correction_keys[f"{batch_number}r"] = key
+                if analyst:
+                    if diagnoses:
+                        correction += (" Regenerate from source. Each supported observation needs the exact direct"
+                                       " evidence_id, matching lines and structured effect in its indexed observed"
+                                        " claim. Otherwise report unresolved. Preserve all valid prior findings."
+                                        " For each correction, explicitly name one predecessor with"
+                                        " replaces_observation_index only when source member, evidence ID, exact"
+                                        " site, kind, guard, action and outcome agree; leave contradictory or"
+                                        " genuinely unresolved predecessors current. Prior observations: "
+                                        + json.dumps([{key: row.get(key) for key in
+                                            ("observation_index", "path", "evidence_id", "start", "end", "kind",
+                                             "condition", "action", "outcome", "status", "reason")}
+                                            for row in value["material_observations"][:12]], ensure_ascii=False)
+                                        + ". Local defects: "
+                                        + ", ".join(diagnoses[:12]))
+                    baseline = valid_citation_baseline(value, accepted, {n - 1 for n in unsupported}, batch=batch_number)
+                    if previous := correction_baselines.pop(batch_number, None):
+                        preserve_citation_baseline(baseline, baseline["claims"], previous, sources)
+                    correction_baselines[f"{batch_number}r"] = baseline
                 pending.appendleft((f"{batch_number}r", context.model_copy(update={
                     "feedback": f"{context.feedback}\n{correction}".strip()})))
                 totals["scope_retries"] = totals.get("scope_retries", 0) + 1
-                totals["execution_events"].append({**activity, "status": "citation_retry" if invalid else "scope_retry",
+                status = "citation_retry" if invalid else "material_retry" if diagnoses else "scope_retry"
+                totals["execution_events"].append({**activity, "status": status, "defects": diagnoses,
                     "output_claim_count": len(value.get("claims", [])), "tool_invocations": result.tool_calls})
                 continue
             if invalid:
-                accepted = [claim for index, claim in enumerate(accepted) if index not in invalid]
-                value["gaps"].append(f"A3 citation review required for batch {batch_number}: "
+                if not analyst:
+                    accepted = [claim for index, claim in enumerate(accepted) if index not in invalid]
+                value["gaps"].append(f"{agent_id} citation review required for batch {batch_number}: "
                                      f"{len(invalid)} claims excluded after correction for invalid source locations.")
                 totals["execution_events"].append({**activity, "status": "invalid_citations_excluded",
                                                     "excluded_claim_count": len(invalid)})
-            if sources is not None and agent_id in {"A1", "A2"}:
-                primary = {item["id"] for item in context.evidence if item["path"] == context.scope}
-                accepted = [entry for entry in accepted if primary.intersection(entry["evidence"])]
-                valid_dependencies = [edge for edge in value["dependencies"]
-                                      if primary.intersection(edge["evidence"])
-                                      and set(edge["evidence"]) <= current and edge["target"].strip()]
-                for edge in valid_dependencies:
-                    edge["evidence"].sort(key=lambda key: key not in primary)
-                if len(valid_dependencies) != len(value["dependencies"]):
-                    value["gaps"].append("Excluded dependencies without an in-scope original source citation.")
-                value["dependencies"] = valid_dependencies
-            if len(accepted) + len(invalid) != len(value["claims"]):
+            if analyst:
+                for index in unsupported:
+                    accepted[index - 1]["certainty"] = "unresolved"
+                if baseline := correction_baselines.pop(batch_number, None):
+                    preserve_citation_baseline(value, accepted, baseline, sources)
+                if diagnoses or any(row["status"] == "unresolved" and not row.get("superseded_by")
+                                    and row.get("claim_exclusion_reason")
+                                    for row in value["material_observations"]):
+                    value["gaps"].append(f"{agent_id} material review required for batch {batch_number}: "
+                                         + (", ".join(diagnoses) or "unresolved observation after correction"))
+            elif len(accepted) + len(invalid) != len(value["claims"]):
                 value["gaps"].append("Excluded model output outside this invocation's assigned sections or evidence.")
             value["claims"] = accepted
             if cache and not discarded_all and not invalid:
@@ -600,7 +942,7 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_
                 "response_cache_ref": response_key, "output_sha256": digest(encode(value)),
                 "output_claim_count": len(value["claims"]), "output_evidence_ids": output_evidence,
                 "tool_invocations": result.tool_calls})
-            outputs.append(value)
+            outputs.append({**value, "_batch": str(batch_number)})
     apply_cost(agent_id, totals)
     return outputs, totals, lifecycle["schema_version"]
 
@@ -659,31 +1001,57 @@ def consolidated_context(discovery, prior, feedback, sections, facts, source_fir
                         gaps=[gap[:300] for gap in gaps[:30]])
 
 
-def source_support(discovery, sources, path, incoming=None, outgoing=None, *, limit=4500):
-    """Retrieve definitions and call sites at the originating or target line."""
+def source_support(discovery, sources, path, incoming=None, outgoing=None, *, limit=4500,
+                   source_range=None, diagnostics=False):
+    """Retrieve bounded declarations and call sites, preferring the current source range."""
     if incoming is None or outgoing is None:
         incoming, outgoing = source_relationships(discovery)
     selected, hints, size = {}, [], 0
-    for edge, related, line in [
-        *((edge, edge["resolved"], 1) for edge in outgoing[path]),
-        *((edge, edge["path"], edge["start"]) for edge in incoming[path]),
-    ]:
-        if related == path or related not in sources.paths:
+    omissions = {}
+
+    def omit(reason, related):
+        item = omissions.setdefault(reason, {"reason": reason, "count": 0, "paths": []})
+        item["count"] += 1
+        if related and related not in item["paths"] and len(item["paths"]) < 8:
+            item["paths"].append(related)
+
+    candidates = []
+    for edge in outgoing[path]:
+        declaration = edge.get("declaration") or {}
+        if declaration.get("path") and declaration.get("line"):
+            candidates.append((edge, declaration["path"], declaration["line"], "declaration"))
+        candidates.append((edge, edge["resolved"], 1, "target"))
+    candidates.extend((edge, edge["path"], edge["start"], "caller") for edge in incoming[path])
+    if source_range is not None:
+        first, last = source_range
+        candidates.sort(key=lambda item: (
+            not (item[0]["path"] == path and first <= item[0]["start"] <= last),
+            item[3] != "declaration", item[3] != "caller"))
+    for edge, related, line, role in candidates:
+        if related == path and (source_range is None or first <= line <= last):
+            continue
+        if related not in sources.paths:
+            omit("unavailable_support", related)
             continue
         ref = sources.read(related, line)
         if "id" not in ref:
+            omit("unavailable_support", related)
             continue
         cost = len(encode(ref))
         if ref["id"] not in selected and size + cost > limit:
+            omit("byte_limit", related)
             continue
         if ref["id"] not in selected:
             selected[ref["id"]] = ref
             size += cost
-        hints.append({"path": edge["path"], "start": edge["start"], "category": edge["category"],
-                      "export_candidate": edge["resolved"], "support_id": ref["id"]})
-        if len(hints) >= 16:
-            break
-    return list(selected.values()), hints
+        if len(hints) < 16:
+            hints.append({"path": edge["path"], "start": edge["start"], "category": edge["category"],
+                          "export_candidate": edge["resolved"], "support_id": ref["id"],
+                          "support_role": role, "support_path": related, "support_line": line})
+        else:
+            omit("hint_limit", related)
+    result = (list(selected.values()), hints)
+    return (*result, list(omissions.values())) if diagnostics else result
 
 
 def source_relationships(discovery):
@@ -828,12 +1196,38 @@ def source_contexts(discovery, sources, feedback, sections, agent_id):
         from .repository_manifest import assigned
         if not assigned(sources, path, agent_id):
             continue
-        supplemental, provenance = source_support(discovery, sources, path, incoming, outgoing, limit=1800)
         from .config import BATCH_BYTES
         for group in batches(sources.spans(path), BATCH_BYTES):
-            optional = [hint for hint in hints[path] if group[0]["start"] <= hint["start"] <= group[-1]["end"]][:6]
+            supplemental, provenance, omissions = source_support(
+                discovery, sources, path, incoming, outgoing, limit=1800,
+                source_range=(group[0]["start"], group[-1]["end"]), diagnostics=True)
+            local_hints = [hint for hint in hints[path]
+                           if group[0]["start"] <= hint["start"] <= group[-1]["end"]]
+            optional = local_hints[:6]
+            if len(local_hints) > 6:
+                row = next((item for item in omissions if item["reason"] == "hint_limit"), None)
+                if row is None:
+                    row = {"reason": "hint_limit", "count": 0, "paths": []}
+                    omissions.append(row)
+                row["count"] += len(local_hints) - 6
+                if path not in row["paths"] and len(row["paths"]) < 8:
+                    row["paths"].append(path)
+            if len(provenance) > 6:
+                extra = provenance[6:]
+                row = next((item for item in omissions if item["reason"] == "hint_limit"), None)
+                if row is None:
+                    row = {"reason": "hint_limit", "count": 0, "paths": []}
+                    omissions.append(row)
+                row["count"] += len(extra)
+                for hint in extra:
+                    related = hint["support_path"]
+                    if related not in row["paths"] and len(row["paths"]) < 8:
+                        row["paths"].append(related)
+            omitted = ([{"support_omissions": omissions,
+                         "note": "Omitted support was not inspected; do not infer absent functionality."}]
+                       if omissions else [])
             yield AgentContext(evidence=[*group, *supplemental], claims=[], feedback=feedback, sections=sections, scope=path,
-                               static_hints=[*optional, *provenance[:6]], related_members=linked.get(path, [])[:8])
+                               static_hints=[*optional, *provenance[:6], *omitted], related_members=linked.get(path, [])[:8])
 
 
 def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None, sources=None):
@@ -884,43 +1278,104 @@ def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None, s
         else:
             yield snapshot
         return
-def collect_dependencies(outputs, sources, discovery=None):
-    # Citations may name both ends in either order. Only a unique cited
-    # statement can override the submitted origin before A3 indexes it.
+def collect_dependencies(outputs, sources, discovery=None, *, with_diagnostics=False):
+    # A span is evidence for a site, never the site's coordinate or binding.
+    from .dependency_reconciliation import (declared_build_outputs, identity, statement_sites,
+                                            statement_targets)
     static = defaultdict(list)
     for row in (discovery or {}).get("edges", []):
-        if row.get("resolved"):
-            static[row["category"], row["resolved"]].append(row)
-    edges = {}
+        static[row["category"], row["path"]].append(row)
+    edges, rejected_bindings, conflicts = {}, [], set()
+    build_intents = declared_build_outputs(sources)
     for output in outputs:
         for candidate in output["dependencies"]:
             target = " ".join(candidate["target"].split())[:200]
             if not candidate["evidence"]:
                 continue
-            key = candidate["evidence"][0]
-            span = sources.resolve(key)
-            if not span or not target:
+            origin = sources.resolve(candidate["evidence"][0])
+            if not origin or origin["path"] not in sources.paths or not target:
                 continue
-            resolved = candidate["target_path"]
-            resolved = resolved if resolved in sources.paths and candidate["certainty"] == "observed" else ""
-            matches = {}
-            for citation in candidate["evidence"]:
-                location = sources.resolve(citation)
-                if not location:
-                    continue
-                for row in static[candidate["category"], resolved]:
-                    if (row["path"] == location["path"] and
-                            location["start"] <= row["start"] <= location["end"]):
-                        matches.setdefault(row["path"], (citation, location, row))
-            if len(matches) == 1:
-                key, span, statement = next(iter(matches.values()))
-                target = statement["target"]
-            edge = {"id": key, "path": span["path"], "start": span["start"], "target": target,
-                    "resolved": resolved, "resolution": "export candidate" if resolved else "unresolved",
-                    "category": candidate["category"], "certainty": candidate["certainty"] if resolved else "unresolved",
-                    "evidence": list(dict.fromkeys([key, *candidate["evidence"]]))}
-            edges[(key, edge["category"], target, resolved)] = edge
-    return list(edges.values())
+            spans = [(key, span) for key in candidate["evidence"]
+                     if (span := sources.resolve(key)) and span["path"] == origin["path"]]
+            declared_start, declared_end = candidate.get("start"), candidate.get("end")
+            coordinates_valid = ((declared_start is None and declared_end is None) or
+                                 (isinstance(declared_start, int) and
+                                  (declared_end is None or isinstance(declared_end, int)) and
+                                  any(span["start"] <= declared_start <=
+                                      (declared_end if declared_end is not None else declared_start) <= span["end"]
+                                      for _, span in spans)))
+            sites = ([(key, span, site, end, basis) for key, span in spans
+                      for site, end, basis in statement_sites(
+                          sources, span, candidate, static[candidate["category"], span["path"]])
+                      if span["start"] <= site <= end <= span["end"]
+                      and (declared_end is None or end == declared_end)] if coordinates_valid else [])
+            if any(basis != "unsupported" for _, _, _, _, basis in sites):
+                sites = [item for item in sites if item[4] != "unsupported"]
+            elif sites:
+                sites = [sites[0]]
+            # A rejected proposal still needs an auditable disposition. Anchor that
+            # diagnostic to the cited span, without asserting a statement site.
+            diagnostic_only = not sites
+            if diagnostic_only:
+                key, span = spans[0]
+                sites = [(key, span, span["start"], span["start"], "unsupported")]
+            for key, span, site, end, basis in sites:
+                source_line = sources.lines(span["path"])[site - 1]
+                source_targets = [operand for operand in statement_targets(candidate["category"], source_line)
+                                  if identity(operand) == identity(target)]
+                lexical_target = source_targets[0] if source_targets else target
+                resolved = candidate["target_path"] if candidate["target_path"] in sources.paths else ""
+                executable = basis in {"cited deterministic statement", "cited source statement and target identity"}
+                confirmed = bool(resolved and candidate["certainty"] == "observed" and executable)
+                declaration = bool(resolved and basis == "cited target assignment and export identity")
+                intents = build_intents.get(identity(lexical_target), [])
+                build_intent = intents[0] if len(intents) == 1 else None
+                edge = {"id": key, "path": span["path"], "start": site, "end": end,
+                        "origin_evidence_id": key,
+                        "proposed_origin_evidence_id": candidate["evidence"][0],
+                        "reported_start": candidate.get("start"), "reported_end": candidate.get("end"),
+                        "target": target, "resolved": resolved if confirmed or declaration else "",
+                         "lexical_target": lexical_target, "export_source_identity":
+                         resolved if confirmed or declaration else None,
+                         "intended_build_output": build_intent, "runtime_binding": "unverified",
+                        "resolution": "export candidate" if confirmed else
+                                      "runtime binding unverified" if declaration else
+                                      "unsupported binding" if basis == "unsupported" else "unresolved",
+                        "category": candidate["category"],
+                        "certainty": candidate["certainty"] if confirmed or declaration else "unresolved",
+                        "evidence": list(dict.fromkeys([key, *candidate["evidence"]])),
+                        "origin_verification": basis,
+                        "resolution_basis": basis if basis != "unsupported" else
+                                            "reported site outside cited origin spans" if diagnostic_only and
+                                            not coordinates_valid else
+                                            "no verified dependency statement in cited source spans" if diagnostic_only else
+                                            "target absent from cited origin statement or export identity mismatch"}
+                if diagnostic_only:
+                    edge["diagnostic_anchor"] = True
+                for optional in ("column", "file"):
+                    if candidate.get(optional) is not None:
+                        edge[optional] = candidate[optional]
+                # A proposal's optional file hint is not the originating call
+                # statement. Keep distinct source sites and qualified operands;
+                # never let a later rejected binding replace a verified origin.
+                site_key = (span["path"], site, end, edge["category"], identity(lexical_target))
+                if basis == "unsupported":
+                    rejected_bindings.append({**edge, "diagnostic_only": True})
+                elif site_key in conflicts:
+                    rejected_bindings.append({**edge, "diagnostic_only": True,
+                                              "resolution_basis": "conflicting export source candidates"})
+                elif (site_key in edges and edges[site_key]["resolved"] and edge["resolved"]
+                      and edges[site_key]["resolved"] != edge["resolved"]):
+                    conflicts.add(site_key)
+                    rejected_bindings.append({**edge, "diagnostic_only": True,
+                                              "resolution_basis": "conflicting export source candidates"})
+                    edges[site_key].update(resolved="", export_source_identity=None,
+                                           resolution="ambiguous export candidates", certainty="unresolved")
+                elif site_key not in edges or (edges[site_key]["resolution"] != "export candidate"
+                                               and edge["resolution"] == "export candidate"):
+                    edges[site_key] = edge
+    verified = list(edges.values())
+    return (verified, rejected_bindings) if with_diagnostics else verified
 
 
 def semantic_context_budget():
@@ -1617,6 +2072,7 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
               "cache_hits": 0}
     schema_version = lifecycle["schema_version"]
     contract = output_contract(agent_id, sources is not None)
+    local_copies = []
     if AGENT_RUNTIME == "direct":
         groups = contexts_for(agent_id, discovery, prior, feedback, sections, AGENT_RUNTIME, sources)
         synthesis_sections = [s for s in sections if s in {"overview", "architecture"}] if sources is not None and agent_id == "A3" else []
@@ -1700,22 +2156,38 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
                     outputs.extend(authored)
                     add_metrics(totals, metrics)
         result = {k: [item for output in outputs for item in output[k]] for k in ("claims", "gaps")}
+        if sources is not None and agent_id in {"A1", "A2"}:
+            result["material_observations"] = [row for output in outputs
+                                               for row in output.get("material_observations", [])]
+            result["historical_material_observations"] = [row for output in outputs
+                for row in output.get("historical_material_observations", [])]
         if agent_id == "A3" and sources is None:
             fallback = local_author(discovery, prior, feedback)
-            covered = {(entry["section"], evidence) for entry in result["claims"] for evidence in entry["evidence"]
-                       if entry["section"] in sections}
-            result["claims"].extend(entry for entry in fallback["claims"]
-                                    if entry["section"] in sections
-                                    and any((entry["section"], evidence) not in covered for evidence in entry["evidence"]))
+            covered = {claim_identity(entry) for entry in result["claims"]}
+            local_copies = [entry for entry in fallback["claims"]
+                            if entry["section"] in sections and claim_identity(entry) not in covered]
+            result["claims"].extend(local_copies)
             result["gaps"].extend(fallback["gaps"])
     elif agent_id in {"A1", "A2"}:
         result = local_analysis(agent_id, discovery, feedback)
     else:
         result = local_author(discovery, prior, feedback)
+        local_copies = result["claims"]
     result["claims"] = [entry for entry in result["claims"] if entry["section"] in sections]
     if sources is not None and agent_id in {"A1", "A2"}:
         result["dependencies"] = [edge for output in outputs for edge in output["dependencies"]]
+    # The offline Claim contract has no detail fields. Preserve trusted local
+    # copies separately without relaxing validation of any model response.
+    copied = {}
+    if local_copies and sources is None:
+        local_ids = {id(row) for row in local_copies}
+        for index, row in enumerate(result["claims"]):
+            if id(row) in local_ids:
+                copied[index] = row
+                result["claims"][index] = {key: row[key] for key in Claim.model_fields}
     result = contract.model_validate(result).model_dump()
+    for index, row in copied.items():
+        result["claims"][index].update(row)
     known = {f["id"] for f in discovery["facts"]
              if sources is None or agent_id == "A3" and f["category"] == "inventory"}
     if sources is not None:
@@ -1724,14 +2196,50 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
         known &= {key for option in [*prior, local_author(discovery, [], "")]
                   for entry in option["claims"] for key in entry["evidence"]}
     filtered = []
-    for entry in result["claims"]:
+    kept_positions = []
+    for position, entry in enumerate(result["claims"]):
         if entry["section"] not in sections or not entry["evidence"] or not set(entry["evidence"]) <= known:
             result["gaps"].append(f"Excluded one {agent_id} claim with invalid section or evidence.")
             continue
         filtered.append(entry)
+        kept_positions.append(position)
     result["claims"] = [{**entry, "id": f"{agent_id}-{n:05}"} for n, entry in enumerate(filtered, 1)]
     if sources is not None and agent_id in {"A1", "A2"}:
-        result["dependencies"] = collect_dependencies([result], sources, discovery)
+        result["historical_material_observations"] = [{**row, "role": agent_id,
+            "sha256": sources.paths.get(row["path"], {}).get("sha256")}
+            for row in result.get("historical_material_observations", [])]
+        original_claims = [claim for output in outputs for claim in output["claims"]]
+        claim_ids = {id(original_claims[position]): assigned["id"]
+                     for position, assigned in zip(kept_positions, result["claims"])}
+        reconciled = []
+        for output in outputs:
+            for observation_index, row in enumerate(output.get("material_observations", []), 1):
+                index = row.get("claim_index")
+                claim = output["claims"][index - 1] if index and index <= len(output["claims"]) else None
+                path = row["path"]
+                member = sources.paths.get(path, {})
+                reconciled.append({key: value for key, value in {
+                    **row, "role": agent_id, "sha256": member.get("sha256"), "batch": output.get("_batch"),
+                    "observation_index": row.get("observation_index") or observation_index,
+                    "origin_batch": row.get("origin_batch") or output.get("_batch"),
+                    "original_claim_index": row.get("original_claim_index"),
+                    "accepted_claim_index": index if claim is not None else None,
+                    "claim_id": claim_ids.get(id(claim)) if claim is not None else None,
+                    "claim_exclusion_reason": (row.get("claim_exclusion_reason") or
+                                               ("claim_rejected_after_aggregation" if claim is not None else
+                                                "unlinked_in_response")) if not (claim is not None and
+                                                id(claim) in claim_ids) else None}.items()
+                    if key != "claim_index"})
+        result["material_observations"] = reconciled
+        from .material_obligations import material_obligation_report
+        checked = material_obligation_report(agent_id, result, discovery)
+        for row, verdict in zip(result["material_observations"], checked["observed"]):
+            row["reported_status"] = row["status"]
+            row["status"] = verdict["validated_status"]
+            row["support_exclusion_reason"] = verdict["support_exclusion_reason"]
+    if sources is not None and agent_id in {"A1", "A2"}:
+        result["dependencies"], result["dependency_diagnostics"] = collect_dependencies(
+            [result], sources, discovery, with_diagnostics=True)
         if agent_id == "A2":
             result["gaps"].append("Runtime library lists, overrides, and external object bindings require confirmation.")
     if sources is not None and agent_id == "A3" and "dependencies" in sections:
@@ -1744,7 +2252,9 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
                 if key not in by_claim:
                     by_claim[key] = f"A3-{len(result['claims']) + 1:05}"
                     result["claims"].append({**entry, "id": by_claim[key], "origin": "dependency index"})
-                edges[key] = {**edge, "claim_id": by_claim[key]}
+                site_key = (edge.get("path"), edge.get("start"), edge.get("end"),
+                            edge.get("category"), edge.get("target"), edge.get("resolved"), edge.get("file"))
+                edges[site_key] = {**edge, "claim_id": by_claim[key]}
         result["source_edges"] = list(edges.values())
     result["gaps"] = list(dict.fromkeys(result["gaps"]))
     result["metrics"] = {**totals, "targeted_reanalysis": refinement_metrics, "agent": agent_id, "blueprint": profile["version"], "schema": schema_version,
@@ -1754,7 +2264,6 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
         from .source_coverage import source_processing_report
         result["metrics"]["source_processing"] = source_processing_report(
             agent_id, sources, result, totals.get("execution_events", []))
-    from .agent_validation import validate_agent_output
     result["metrics"]["validation"] = validate_agent_output(agent_id, result, discovery, sources, prior if agent_id == "A3" else ())
     candidates = result["metrics"].pop("component_candidates", [])
     if candidates and result["metrics"]["validation"]["status"] in {"PASSED", "PASSED_WITH_LIMITATIONS"}:

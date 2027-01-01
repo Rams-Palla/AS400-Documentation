@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from .agent_validation import claim_identity, reconcile_claims
 from .agents import SECTIONS
 from .catalog import (DATABASE_KINDS, add_display_positions, declared_layouts, feature_associations, feature_index,
                       language_layouts, related_claims)
@@ -30,6 +31,94 @@ from .store import digest, encode
 
 
 PACKAGE_ROOT = None
+
+
+def _direct_documented_paths(traces):
+    return {ref["path"] for row in traces if row["section"] != "inventory"
+            for ref in row["evidence"] if ref.get("assertion_support") or
+            any(loc.get("role") == "direct" for loc in ref.get("locations", []))}
+
+
+def traceability_sidecar(doc, destinations, assets):
+    """Reconcile source, analyst, A3 and published claim references."""
+    inventory = {row["path"]: row for row in doc["inventory"]}
+    traces = {row["claim_id"]: row for row in doc["traceability"]}
+    claims = {row["id"] for section in doc["sections"] for row in section["claims"]}
+    if claims != set(traces):
+        raise ValueError("Traceability sidecar claims do not reconcile.")
+    def checked(ref):
+        path, start, end = ref["path"], ref["start"], ref["end"]
+        if (path not in inventory or not 1 <= start <= end <= inventory[path]["line_count"]
+                or ref.get("sha256") != inventory[path]["sha256"]):
+            raise ValueError("Traceability sidecar has an invalid source span.")
+        if any(not start <= loc["start"] <= loc["end"] <= end for loc in ref.get("locations", [])):
+            raise ValueError("Traceability sidecar has an invalid direct location.")
+        return {key: ref[key] for key in ("id", "path", "start", "end", "sha256", "locations", "evidence_role")
+                if key in ref}
+    pages = {}
+    gaps = []
+    for ident in sorted(claims):
+        target = destinations.get(ident)
+        if target:
+            page = target.split("#", 1)[0]
+            if page not in assets:
+                raise ValueError("Traceability sidecar references a missing published page.")
+            if "#" in target and f'id="{target.split("#", 1)[1]}"'.encode() not in assets[page]:
+                raise ValueError("Traceability sidecar references a missing published anchor.")
+            pages[ident] = target
+        else:
+            gaps.append({"claim_id": ident, "reason": "No published claim destination."})
+    upstream = []
+    for row in doc["quality"].get("claim_lineage", []):
+        final = row["claim_ids"]
+        if any(ident not in claims for ident in final):
+            raise ValueError("Traceability sidecar references a missing final claim.")
+        source = doc.get("analyst_findings", {}).get(row["upstream_claim_id"])
+        if source is None:
+            gaps.append({"upstream_claim_id": row["upstream_claim_id"], "reason": "Analyst finding source unavailable."})
+        if row["gap"]:
+            gaps.append({"upstream_claim_id": row["upstream_claim_id"], "reason": row["gap"]})
+        upstream.append({"upstream_claim_id": row["upstream_claim_id"],
+                         "agent": source.get("agent") if source else None,
+                         "source_spans": [checked(ref) for ref in source.get("source_spans", [])] if source else [],
+                         "disposition": row["disposition"], "final_claim_ids": final,
+                         "published_pages": [pages[ident] for ident in final if ident in pages], "gap": row["gap"]})
+    by_final = defaultdict(list)
+    for row in upstream:
+        for ident in row["final_claim_ids"]:
+            by_final[ident].append(row["upstream_claim_id"])
+    final = [{"claim_id": ident, "source_spans": [checked(ref) for ref in traces[ident]["evidence"]],
+              "upstream_claim_ids": sorted(by_final[ident]), "published_page": pages.get(ident),
+              "gap": None if ident in pages else "No published claim destination."}
+             for ident in sorted(claims)]
+    analyst_findings = [{"finding_id": ident, "agent": row["agent"],
+                         "source_spans": [checked(ref) for ref in row["source_spans"]],
+                         "final_claim_ids": sorted({final_id for item in upstream
+                                                    if item["upstream_claim_id"] == ident
+                                                    for final_id in item["final_claim_ids"]})}
+                        for ident, row in sorted(doc.get("analyst_findings", {}).items())]
+    source_members = []
+    for path in sorted(inventory):
+        analyst_ids = sorted(row["finding_id"] for row in analyst_findings
+                             if any(ref["path"] == path for ref in row["source_spans"]))
+        final_ids = sorted(row["claim_id"] for row in final
+                           if any(ref["path"] == path for ref in row["source_spans"]))
+        direct_ids = sorted(ident for ident in final_ids if any(
+            ref["path"] == path and (ref.get("assertion_support") or any(
+                loc.get("role") == "direct" for loc in ref.get("locations", [])))
+            for ref in traces[ident]["evidence"]))
+        gap = None if final_ids else "No retained claim cites this source member."
+        if gap:
+            gaps.append({"path": path, "reason": gap})
+        source_members.append({"path": path, "sha256": inventory[path]["sha256"],
+                               "upstream_claim_ids": analyst_ids, "final_claim_ids": final_ids,
+                               "direct_final_claim_ids": direct_ids,
+                               "contextual_final_claim_ids": sorted(set(final_ids) - set(direct_ids)),
+                               "published_pages": sorted({pages[ident] for ident in final_ids if ident in pages}),
+                               "gap": gap})
+    return {"schema": "source-document-traceability/v1", "analyst_findings": analyst_findings,
+            "upstream_findings": upstream,
+            "final_claims": final, "source_members": source_members, "gaps": gaps}
 
 
 @contextmanager
@@ -110,8 +199,20 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     rejected = []
     observations = []
     from .source_evidence import declaration_support, scoped_security_observation
-    seen_assertions = set()
-    seen_semantics = set()
+    seen_assertions = {}
+    seen_semantics = {}
+    merged = {}
+    identities = {}
+    eligible_ids = set()
+    merge_targets = set()
+
+    def distinct_id(ident, claim):
+        # Keep legacy IDs unless the same ID would cover different material content.
+        key = claim_identity({**claim, "evidence": []})
+        if identities.setdefault(ident, key) != key:
+            return stable_id(ident.rsplit("-", 1)[0], ident, key)
+        return ident
+
     gaps = list(dict.fromkeys(map(redact_text, discovery["gaps"] + author["gaps"] + review["gaps"])))
     for entry in author["claims"]:
         ident = entry["id"]
@@ -168,25 +269,38 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
         clean["stable_id"] = stable_id("claim", entry["section"], clean["text"], *sorted(set(entry["evidence"])))
         clean["semantic_id"] = stable_id("assertion", clean["section"], " ".join(clean["text"].casefold().split()),
                                          encode(detail.get("branches", [])).decode())
-        # Keep distinct branches with the same prose when their precise locations or outcomes differ.
-        normalized = (entry["section"], " ".join(clean["text"].casefold().rstrip(".").split()),
-                      tuple(sorted(set(entry["evidence"]))), encode(detail.get("evidence_locations", [])),
-                      encode(detail.get("branches", [])), encode(detail.get("transitions", [])))
-        direct_places = tuple(sorted({(location["evidence_id"], location["start"], location["end"])
-                                      for location in detail.get("evidence_locations", []) if location["role"] == "direct"
-                                      and any(location["evidence_id"] == ref["id"] and ref["line"] <= location["start"]
-                                              <= location["end"] <= ref["end"] for ref in valid_refs)}))
-        structured_content = {key: value for key, value in detail.items() if value and key not in {
+        # Compare before redaction so masking a value cannot create a false duplicate.
+        normalized = claim_identity(entry)
+        locations = detail.get("evidence_locations", [])
+        valid_locations = [loc for loc in locations if any(loc["evidence_id"] == ref["id"] and
+                           ref["line"] <= loc["start"] <= loc["end"] <= ref["end"] for ref in valid_refs)]
+        direct_places = tuple(sorted({(loc["evidence_id"], loc["start"], loc["end"])
+                                      for loc in valid_locations if loc["role"] == "direct"}))
+        structured_content = {key: value for key, value in (entry.get("detail") or {}).items() if value and key not in {
             "domain", "capability_type", "evidence_locations", "equivalent_feature_labels", "related_unit_headings"}}
-        semantic_decision = (clean["section"], direct_places, encode(structured_content)) if (
-            direct_places and structured_content.get("branches") and verdict and verdict["status"] == "supported") else None
-        if normalized in seen_assertions or semantic_decision is not None and semantic_decision in seen_semantics:
-            rejected.append({"claim_id": ident, "reason": "Duplicate assertion in its owning section.",
-                             "evidence": valid_refs, "section": entry["section"]})
+        branches = structured_content.get("branches")
+        semantic_decision = (clean["section"], clean.get("certainty"), direct_places, encode(structured_content)) if (
+            direct_places and branches and all(branch.get("outcome") for branch in branches)
+            and verdict and verdict["status"] == "supported") else None
+        eligible = (clean.get("certainty") != "unresolved" and (not verdict or verdict["status"] == "supported")
+                    and (not locations or len(valid_locations) == len(locations) and
+                         any(loc["role"] in {"direct", "declaration"} for loc in valid_locations)))
+        # Offline exact copies have deterministic fact checks only. Source-level
+        # merges require explicit support for both candidates.
+        can_merge = eligible and (sources is None or verdict is not None)
+        survivor = seen_assertions.get(normalized) or seen_semantics.get(semantic_decision)
+        if can_merge and survivor:
+            merged[ident] = survivor
             continue
-        seen_assertions.add(normalized)
-        if semantic_decision is not None:
-            seen_semantics.add(semantic_decision)
+        if eligible:
+            eligible_ids.add(ident)
+        if can_merge:
+            merge_targets.add(ident)
+            seen_assertions[normalized] = ident
+            if semantic_decision is not None:
+                seen_semantics[semantic_decision] = ident
+        for key in ("stable_id", "semantic_id"):
+            clean[key] = distinct_id(clean[key], entry)
         clean["semantic_review"] = evidence_status(verdict, ident in blocked)
         clean["review_reason"] = redact_text(verdict["reason"]) if verdict else None
         claims.append(clean)
@@ -201,18 +315,29 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     } for c in claims]
     documented = {ref["path"] for row in traces if row["section"] != "inventory" for ref in row["evidence"]}
     analyzed = set()
+    analyst_records = {}
     for role in ("A1", "A2"):
         output = (analysis or {}).get(role, {})
+        if output.get("metrics", {}).get("validation", {}).get("status") == "FAILED":
+            continue
         for item in [*output.get("claims", []), *output.get("dependencies", [])]:
-            for key in item["evidence"]:
+            refs_for_item = []
+            for key in item.get("evidence", []):
                 fact = facts.get(key) or (sources.resolve(key) if sources is not None else None)
-                if fact:
+                if fact and fact["path"] in files and 1 <= fact["start"] <= fact["end"] <= files[fact["path"]]["line_count"]:
                     analyzed.add(fact["path"])
+                    refs_for_item.append({"id": key, "path": fact["path"], "start": fact["start"],
+                                          "end": fact["end"], "sha256": files[fact["path"]]["sha256"]})
+            if item.get("id") and refs_for_item:
+                analyst_records[item["id"]] = {"agent": role, "source_spans": refs_for_item}
     analyst_findings = set(analyzed)
-    analyzed.update(documented)
     comparable = {p for p, i in files.items() if i["kind"] in PROGRAMS | DDS | {"Db2 SQL", "Copybook", "Binder"}
                   and i["line_count"]}
     scoped = set(sources.index()) if sources is not None else comparable
+    manifest_rows = discovery.get("repository_manifest", {}).get("inventory", [])
+    analysis_scope = ({row["path"] for row in manifest_rows if row.get("entry_type") == "file"
+                       and row.get("analysis_eligible") and row.get("primary_agent") in {"A1", "A2"}} & scoped
+                      if manifest_rows else scoped)
     edges = discovery["edges"]
     if sources is not None:
         retained = {c["id"] for c in claims}
@@ -284,13 +409,19 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
         association_audit = recover_associations(claims, associations, previous, sources)
     if any(row["name"] == "Functionality unresolved" for row in features):
         gaps.append("Some functional descriptions could not be assigned to a verified business feature.")
-    coverage = round(100 * len(documented & scoped) / len(scoped), 1) if scoped else 0
+    direct_documented = _direct_documented_paths(traces)
+    coverage = round(100 * len(direct_documented & scoped) / len(scoped), 1) if scoped else None
+    contextual_reach = round(100 * len(documented & scoped) / len(scoped), 1) if scoped else None
+    snapshot_rows = discovery.get("repository_manifest", {}).get("source_boundary", {}).get("snapshot_files")
+    snapshot_count = provenance.get("snapshot_files")
+    if snapshot_count is None and isinstance(snapshot_rows, list):
+        snapshot_count = len(snapshot_rows)
     file_count = len(files)
-    score = round(100 * len(claims) / len(author["claims"]), 1) if author["claims"] else 0
+    score = round(100 * len(claims) / len(author["claims"]), 1) if author["claims"] else None
     summary = {"source_files": file_count, "scoped_source_members": len(scoped),
-               "members_with_analysis": len(analyzed & scoped), "members_documented": len(documented & scoped),
-               "coverage_percent": coverage, "coverage_measure": "Eligible members cited by retained non-inventory claims.",
-               "sections": len(SECTIONS), "claims": len(claims), "verified_citations_percent": 100 if claims else 0,
+               "members_with_analysis": len(analyst_findings & analysis_scope), "members_documented": len(direct_documented & scoped),
+               "coverage_percent": coverage, "coverage_measure": "Browsable snapshot members with retained direct non-inventory evidence.",
+               "sections": len(SECTIONS), "claims": len(claims), "verified_citations_percent": None,
                "quality_score": score, "quality_measure": "Percentage of candidate claims retained after evidence checks",
                "review_issues": len(issues), "blocking_findings": len(blocked),
                "unresolved_dependencies": sum(e["resolution"] != "export candidate" for e in edges),
@@ -305,11 +436,59 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
                        row["section"] == "inventory" and original is not None
                        and digest(original.files[ref["path"]]) == ref["sha256"] for ref in row["evidence"])
                    for row in traces)
-    summary["gates"] = quality_gates(len(author["claims"]), len(claims), verified, files, scoped, analyzed, provenance)
+    summary["verified_citations_percent"] = round(100 * verified / len(traces), 1) if traces else None
+    summary["coverage_dimensions"] = {
+        "inventory": {"numerator": len(files), "denominator": snapshot_count,
+                      "status": "MEASURED" if snapshot_count is not None else "NOT_MEASURED",
+                      "scope": "discovered export paths versus recorded snapshot files"},
+        "accepted_analysis_findings": {"numerator": len(analyst_findings & analysis_scope),
+                                       "denominator": len(analysis_scope),
+                                       "status": "MEASURED" if any((analysis or {}).get(role) for role in ("A1", "A2"))
+                                       else "NOT_MEASURED",
+                                       "scope": "scheduled A1/A2 primary source members with valid finding references"},
+        "direct_documentation": {"numerator": len(direct_documented & scoped), "denominator": len(scoped),
+                                 "percent": coverage,
+                                 "scope": "browsable snapshot members with retained direct non-inventory evidence"},
+        "contextual_citation_reach": {"numerator": len(documented & scoped), "denominator": len(scoped),
+                                      "percent": contextual_reach,
+                                      "scope": "browsable snapshot members cited by retained non-inventory claims"},
+        "verified_claim_citations": {"numerator": verified, "denominator": len(traces),
+                                     "scope": "retained claims with verified snapshot citations"},
+        "independent_semantic_accuracy": {"status": "NOT VALIDATED", "numerator": None,
+                                          "denominator": None, "scope": "independently reviewed ground truth"},
+    }
+    summary["coverage_dimensions"]["source_processing"] = {}
+    for role in ("A1", "A2"):
+        totals = (analysis or {}).get(role, {}).get("metrics", {}).get("source_processing", {}).get("summary")
+        measured = isinstance(totals, dict)
+        totals = totals if measured else {}
+        summary["coverage_dimensions"]["source_processing"][role] = {
+            "status": "MEASURED" if measured else "NOT_MEASURED",
+            "numerator": totals.get("files_processed"), "denominator": totals.get("files_eligible"),
+            "spans_submitted": totals.get("spans_submitted"), "spans_expected": totals.get("spans_expected"),
+            "scope": "files and evidence spans scheduled for this analyst"}
+    summary["gates"] = quality_gates(len(author["claims"]), len(claims), verified, files, analysis_scope, analyzed,
+                                     {**provenance, "snapshot_files": snapshot_count})
     summary["comparable_scope"] = {"eligible": len(comparable), "analyzed": len(comparable & analyzed),
                                     "documented": len(comparable & documented)}
     summary["relationship_provenance"] = dict(Counter(edge.get("provenance", "deterministic discovery") for edge in edges))
     summary["review_repairs"] = review.get("repair_metrics", {})
+    # Resolve against actual survivors after review, replacements and SQL filtering.
+    prior = [(analysis or {}).get(role, {}) for role in ("A1", "A2")]
+    lineage = reconcile_claims(
+        prior, author["claims"], merged=merged, rejected=rejected, survivors=eligible_ids.intersection(claim_lookup),
+        merge_targets=merge_targets,
+        lineage=author.get("metrics", {}).get("validation", {}).get("claim_lineage", []))
+    summary["claim_lineage"] = lineage
+    dispositions = Counter(row["disposition"] for row in lineage)
+    preserved = dispositions["retained"] + dispositions["merged"]
+    summary["a3_preservation"] = {"retained": dispositions["retained"], "merged": dispositions["merged"],
+                                  "rejected": dispositions["rejected"], "unresolved": dispositions["unresolved"],
+                                  "numerator": preserved, "denominator": len(lineage),
+                                  "ratio": round(preserved / len(lineage), 4) if lineage else None,
+                                  "scope": "A1/A2 upstream claims, including equivalent claims"}
+    summary["merged_claims"] = {key: target for key, target in merged.items() if target in claim_lookup}
+    gaps = list(dict.fromkeys([*gaps, *(row["gap"] for row in lineage if row["gap"])]))
     refinement = author.get("metrics", {}).get("material_refinement", {})
     summary["evidence_closure"] = {
         "direct_evidence_repaired": sorted(
@@ -320,9 +499,7 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     summary["semantic_regression"] = {"historical_associations": association_audit,
                                       "independent_semantic_validation": "not validated"}
     summary["omission_recovery"] = review.get("omission_recovery", {})
-    summary["rejected_candidate_dispositions"] = dict(Counter(
-        "duplicate" if row["reason"].startswith("Duplicate assertion") else "evidence or review"
-        for row in rejected))
+    summary["rejected_candidate_dispositions"] = {"evidence or review": len(rejected)} if rejected else {}
     summary.update(functional_features=sum(row["name"] != "Functionality unresolved" for row in features),
                    record_layouts=len(layouts), declared_fields=sum(len(record["fields"]) for record in layouts))
     if sources is not None:
@@ -349,12 +526,29 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     doc = {"schema": "1.0", "application": project["name"], "source_sha256": discovery["archive_sha256"],
             "sections": sections, "inventory": list(files.values()), "edges": edges,
             "traceability": traces, "quality": summary, "review_issues": issues, "gaps": gaps,
-            "features": features, "feature_associations": associations, "record_layouts": layouts, "provenance": provenance}
+            "features": features, "feature_associations": associations, "record_layouts": layouts, "provenance": provenance,
+            "analyst_findings": analyst_records}
     repository_manifest = (analysis or {}).get("repository_manifest") or discovery.get("repository_manifest")
     if repository_manifest:
         doc["repository_manifest"] = repository_manifest
     if discovery.get("dependency_graph"):
-        doc["dependency_graph"] = (analysis or {}).get("dependency_graph") or discovery["dependency_graph"]
+        from .repository_manifest import dependency_graph
+        doc["dependency_graph"] = dependency_graph({**discovery, "edges": edges})
+        doc["dependency_graph"]["reconciled_dependencies"] = (analysis or {}).get(
+            "dependency_graph", {}).get("reconciled_dependencies", {"A1": [], "A2": []})
+        before = {(row["source"], row["category"], row["symbol"], site["line"]): row
+                  for row in (analysis or {}).get("dependency_graph", {}).get("edges", [])
+                  for site in row.get("sites", [{"line": row["line"]}])}
+        after = {(row["path"], row["category"], row["target"], row["start"]): row for row in edges}
+        doc["dependency_relationship_changes"] = [
+            {"source": key[0], "category": key[1], "target": key[2], "line": key[3],
+             "analysis_resolution": old.get("resolution"),
+             "assembly_resolution": after.get(key, {}).get("resolution", "not retained"),
+             "reason": after.get(key, {}).get("resolution_basis") or
+                       after.get(key, {}).get("origin_verification") or
+                       "source statement or citation was not retained by assembly"}
+            for key, old in sorted(before.items())
+            if key not in after or old.get("resolution") != after[key].get("resolution")]
     from .calculations import calculation_sites, published_notes
     if original is not None:
         doc["calculation_sites"] = redact_record([
@@ -376,12 +570,27 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     if sources is not None:
         ledger = doc["source_coverage_ledger"] = coverage_ledger(discovery, sources, claims)
         program_status = {row["path"]: row for row in ledger}
+        from .material_obligations import material_obligation_report
+        material = {role: material_obligation_report(role, (analysis or {}).get(role, {}), discovery,
+                                                     repository_manifest)
+                    for role in ("A1", "A2")}
+        summary["outstanding_material_obligations"] = {
+            role: material[role]["outstanding"] for role in ("A1", "A2")}
+        summary["outstanding_responsibilities"] = {
+            role: [row for row in (analysis or {}).get(role, {}).get("metrics", {}).get("validation", {}).get("obligations", [])
+                   if row.get("status") == "UNRESOLVED"]
+            for role in ("A1", "A2")}
         doc["member_coverage"] = [{"path": path, "kind": files[path]["kind"], "discovered": True,
-                                  "analysis_scheduled": bool(analysis), "has_analysis_finding": path in analyst_findings,
+                                  "analysis_scheduled": path in analysis_scope, "has_analysis_finding": path in analyst_findings,
                                   "authoring_candidate": "authored" in reviewed_sources[path],
                                   "reviewed": "reviewed" in reviewed_sources[path],
                                   "repair_reviewed": "repair reviewed" in reviewed_sources[path],
-                                  "retained": path in documented, "completeness": program_status.get(path),
+                                  "retained": path in direct_documented, "contextually_cited": path in documented,
+                                  "completeness": program_status.get(path),
+                                  "material_obligations": {role: material[role]["members"].get(path, {
+                                      "status": "NOT_MEASURED" if material[role]["status"] == "NOT_MEASURED"
+                                      else "not_applicable", "expected": 0, "supported": 0, "unresolved": 0})
+                                      for role in ("A1", "A2")},
                                   "independent_validation": "not validated"} for path in sorted(scoped)]
         strict = [c for c in claims if c["section"] in {"programs", "rules"}]
         direct = {row["claim_id"] for row in traces if any(ref.get("assertion_support") or any(
@@ -426,7 +635,7 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
             detail = claim.get("detail") or {}
             identity = sorted(set(direct)) + (detail.get("branches") or [claim.get("heading")]) if direct else [claim["text"]]
             prefix = "rule" if claim["section"] == "rules" else "functional-block"
-            ident = stable_id(prefix, *identity)
+            ident = distinct_id(stable_id(prefix, *identity), claim)
             if claim["section"] == "programs":
                 claim["functional_block_id"] = ident
                 continue
@@ -458,9 +667,9 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
             if not ref["locations"] and ref["precise_lines"]:
                 ref["evidence_role"] = "Direct branch evidence"
     summary["gates"]["documentation_coverage"] = {
-        "status": "PASS" if coverage >= 95 else "FAIL" if scoped else "NOT APPLICABLE",
-        "numerator": len(documented & scoped), "denominator": len(scoped), "target": .95,
-        "method": "Eligible members cited by retained non-inventory findings. Critical program coverage also requires review.",
+        "status": "PASS" if scoped and coverage >= 95 else "FAIL" if scoped else "NOT APPLICABLE",
+        "numerator": len(direct_documented & scoped), "denominator": len(scoped), "target": .95,
+        "method": "Browsable snapshot members with retained direct non-inventory evidence. Critical program coverage also requires review.",
     }
     summary["gates"]["blocking_findings"] = {
         "status": "FAIL" if blocked else "PASS", "numerator": len(blocked), "denominator": None, "target": 0,
@@ -904,6 +1113,7 @@ def _package(doc, snapshot, prepare_only, approved_dox, output, assets):
                 for row in doc["edges"] if row["resolution"] != "export candidate")),
             "relationships": [{**row, "runtime_verification_required": bool(row.get("resolved"))}
                               for row in doc["edges"]],
+            "analysis_to_assembly_changes": doc.get("dependency_relationship_changes", []),
         })
         assets["documentation.json"] = b""
         assets["bundle-manifest.json"] = b""
@@ -922,6 +1132,9 @@ def _package(doc, snapshot, prepare_only, approved_dox, output, assets):
         }
         gates = doc["quality"]["gates"]
         site_model = json.loads(assets["site-model.json"])
+        assets["source-document-traceability.json"] = encode(traceability_sidecar(
+            doc, site.claim_destinations, assets))
+        doc["quality"]["traceability_sidecar"] = "source-document-traceability.json"
         reference_paths = {row["path"] for row in site_model["files"] if row["reference"] in assets}
         browsable_paths = {row["path"] for row in site_model["files"] if row["source"] in assets}
         expected_files = {row["path"] for row in doc["inventory"]}

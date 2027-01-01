@@ -45,9 +45,15 @@ def source_data(store, key, expected=None):
     if isinstance(store, AzureStore) and folder is not None:
         from .config import MIN_FREE, MAX_ARCHIVE
         target = folder / digest(key.encode())
-        if not target.exists():
+        expected = expected or Path(key).stem
+        if target.exists():
+            if digest(target) != expected:
+                raise ValueError("Staged artifact checksum mismatch.")
+            return target
+        temporary = folder / (target.name + "." + uuid4().hex + ".tmp")
+        try:
             hasher = hashlib.sha256()
-            with target.open("xb") as stream:
+            with temporary.open("xb") as stream:
                 for chunk in store.blobs.download_blob(key, max_concurrency=1).chunks():
                     if key.endswith(".zip") and "/sources/" in key and stream.tell() + len(chunk) > MAX_ARCHIVE:
                         raise ValueError("Remote ZIP exceeds archive policy.")
@@ -55,11 +61,40 @@ def source_data(store, key, expected=None):
                         raise ValueError("Insufficient download disk space.")
                     stream.write(chunk)
                     hasher.update(chunk)
-            if hasher.hexdigest() != (expected or Path(key).stem):
-                target.unlink()
+            if hasher.hexdigest() != expected:
                 raise ValueError("Downloaded artifact checksum mismatch.")
-        return target
+            try:
+                # Linking publishes atomically and fails instead of replacing another writer's file.
+                os.link(temporary, target)
+            except FileExistsError:
+                if digest(target) != expected:
+                    raise ValueError("Staged artifact checksum mismatch.")
+            return target
+        finally:
+            temporary.unlink(missing_ok=True)
     return store.read(key)
+
+
+def verify_blob(store, key, expected):
+    """Verify persisted artifact bytes with bounded memory use."""
+    hasher = hashlib.sha256()
+    if isinstance(store, LocalStore):
+        with (store.root / "blobs" / key).open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                hasher.update(chunk)
+    elif isinstance(store, AzureStore):
+        for chunk in store.blobs.download_blob(key, max_concurrency=1).chunks():
+            hasher.update(chunk)
+    else:
+        data = store.read(key)
+        if isinstance(data, Path):
+            with data.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+        else:
+            hasher.update(data)
+    if hasher.hexdigest() != expected:
+        raise ValueError("Persisted source artifact checksum mismatch.")
 
 
 def data_size(data):

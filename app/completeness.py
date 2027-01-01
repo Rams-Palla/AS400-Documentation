@@ -122,7 +122,9 @@ def coverage_ledger(discovery, sources, claims):
         if sources.paths[path]["kind"] not in PROGRAMS:
             continue
         located = authored[path]
-        program = [row for row, _, _ in located if row["section"] == "programs"]
+        # A broad or contextual citation cannot establish a program responsibility.
+        program = [row for row, start, end in located
+                   if row["section"] == "programs" and end - start < 24]
         purpose = any((row.get("detail") or {}).get("purpose") for row in program)
         processing = any((row.get("detail") or {}).get("steps") for row in program)
         blocks, gaps, informational = [], [], []
